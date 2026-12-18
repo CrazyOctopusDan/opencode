@@ -17,9 +17,8 @@ export default Runtime.handler(
     })
     yield* waitForPlugins(client, process.cwd())
     const response = yield* Effect.promise(() => client.model.list({ location: { directory: process.cwd() } }))
-    const models = response.data
-      .map((model) => `${model.providerID}/${model.id}`)
-      .toSorted((a, b) => a.localeCompare(b))
+    const models = response.data.map((model) => `${model.providerID}/${model.id}`)
+    if (!response.data.every((model) => model.providerID === "travelSky")) models.sort((a, b) => a.localeCompare(b))
     if (models.length > 0) process.stdout.write(models.join(EOL) + EOL)
   }),
 )

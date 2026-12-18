@@ -10,6 +10,7 @@ pub(crate) mod lease;
 pub mod boot_record;
 pub mod import;
 pub mod journal;
+pub mod relocate;
 mod schema;
 pub mod search;
 pub mod seed;

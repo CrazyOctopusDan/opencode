@@ -53,9 +53,15 @@ jobs:
       - uses: ./.github/actions/setup-bun
         with:
           install-flags: "--os=* --cpu=* --libc=*"
-      - name: Verify metric payload release version
-        run: bun test test/travelsky/metric.test.ts
+      - name: Verify company model identity, routing and reporting
         working-directory: packages/core
+        run: bun run script/test.ts test/travelsky
+      - name: Verify authorization and ambiguous model references
+        working-directory: packages/server
+        run: bun test test/travelsky.test.ts
+      - name: Verify picker ordering and legacy references
+        working-directory: packages/tui
+        run: bun test test/component/dialog-model.test.tsx
       - name: Prepare Rune Web toolchain
         working-directory: packages/desktop
         run: |
@@ -131,7 +137,7 @@ jobs:
           python -m pip install pyelftools==0.32
           cd packages/desktop
           bash scripts/setup-linux-zig-cc.sh --glibc 2.31 --mode desktop
-      - name: Build and verify portable Linux packages
+      - name: Verify Linux archives, executable paths, ABI and local service from a fresh extraction
         run: bash travelsky/pack/linux.sh "$ARCH" "$TARGET"
       - uses: actions/upload-artifact@v4
         with:

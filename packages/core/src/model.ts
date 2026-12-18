@@ -114,7 +114,7 @@ export const resolveRef = Effect.fn("Model.resolveRef")(function* (models: Inter
         reason: `Invalid model "${input}". Use "providerID/modelID" or "providerID/modelID#variant".`,
       }),
   })
-  const model = (yield* models.available()).find((model) => model.providerID === ref.providerID && model.id === ref.id)
+  const model = findAvailable(yield* models.available(), ref)
   if (model === undefined) {
     const other = (yield* models.available(["image", "video", "decision"])).find(
       (model) => model.providerID === ref.providerID && model.id === ref.id,
@@ -132,8 +132,26 @@ export const resolveRef = Effect.fn("Model.resolveRef")(function* (models: Inter
           ? `Model "${ref.providerID}/${ref.id}" has no variants. Omit the variant.`
           : `Variant "${ref.variant}" is not available for "${ref.providerID}/${ref.id}". Available: ${model.variants.map((variant) => variant.id).join(", ")}.`,
     })
-  return ref
+  return model.id === ref.id ? ref : Ref.make({ ...ref, id: model.id })
 })
+
+// Older company sessions stored the wire model. Only a unique current grant can resolve that reference.
+function legacy(models: Iterable<Info>, providerID: Provider.ID, id: ID) {
+  if (providerID !== "travelSky" || /~ts-[0-9a-f]{24}$/.test(id)) return
+  const matches = Array.from(models).filter((model) => model.providerID === providerID && model.modelID === id)
+  if (matches.length === 1) return matches[0]
+}
+
+export function findAvailable(models: readonly Info[], ref: Ref) {
+  return (
+    models.find((model) => model.providerID === ref.providerID && model.id === ref.id) ??
+    legacy(models, ref.providerID, ref.id)
+  )
+}
+
+function lookup(models: ReadonlyMap<ID, Info> | undefined, providerID: Provider.ID, id: ID) {
+  if (models) return models.get(id) ?? legacy(models.values(), providerID, id)
+}
 
 type Data = {
   models: Map<Provider.ID, ReadonlyMap<ID, Info>>
@@ -343,7 +361,7 @@ const layer = Layer.effect(
       transform: (update) => prepare.pipe(Effect.andThen(state.transform(update))),
       reload,
       get: Effect.fn("Model.get")((providerID, modelID) =>
-        read().pipe(Effect.map((value) => value.byProvider.get(providerID)?.get(modelID))),
+        read().pipe(Effect.map((value) => lookup(value.byProvider.get(providerID), providerID, modelID))),
       ),
       all: Effect.fn("Model.all")(() => read().pipe(Effect.map((value) => value.all))),
       available: Effect.fn("Model.available")((types?: readonly Model.Type[]) =>
@@ -361,7 +379,12 @@ const layer = Layer.effect(
         const value = yield* read()
         const enabled = (selected: { providerID: string; modelID: string } | undefined) => {
           const model =
-            selected && value.byProvider.get(Provider.ID.make(selected.providerID))?.get(ID.make(selected.modelID))
+            selected &&
+            lookup(
+              value.byProvider.get(Provider.ID.make(selected.providerID)),
+              Provider.ID.make(selected.providerID),
+              ID.make(selected.modelID),
+            )
           return model?.enabled ? model : undefined
         }
         const configured = enabled(value.data.defaultModel)

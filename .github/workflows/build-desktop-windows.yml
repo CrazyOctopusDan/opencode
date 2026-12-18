@@ -53,9 +53,15 @@ jobs:
       - uses: ./.github/actions/setup-bun
         with:
           install-flags: "--os=* --cpu=* --libc=*"
-      - name: Verify metric payload release version
-        run: bun test test/travelsky/metric.test.ts
+      - name: Verify company model identity, routing and reporting
         working-directory: packages/core
+        run: bun run script/test.ts test/travelsky
+      - name: Verify authorization and ambiguous model references
+        working-directory: packages/server
+        run: bun test test/travelsky.test.ts
+      - name: Verify picker ordering and legacy references
+        working-directory: packages/tui
+        run: bun test test/component/dialog-model.test.tsx
       - name: Prepare Rune Web toolchain
         working-directory: packages/desktop
         run: |
@@ -154,11 +160,15 @@ jobs:
           cargo metadata --locked --format-version 1 > /dev/null
 
       - uses: ./.github/actions/setup-bun
+      - name: Verify portable bootstrap, overrides and exclusive Windows file handles
+        if: matrix.arch == 'x64'
+        working-directory: packages/cli
+        run: bun test test/portable.test.ts
       - name: Verify Windows long-path worktrees
         if: matrix.arch == 'x64'
         working-directory: packages/core
         run: bun run script/test.ts test/git.test.ts --test-name-pattern="Git worktrees"
-      - name: Build installer and portable ZIP from the same Rune app
+      - name: Build installer and verify portable ZIP, storage isolation and restart
         shell: pwsh
         run: |
           python -m pip install pefile==2024.8.26

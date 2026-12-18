@@ -7,6 +7,33 @@ import { model, renderLocal } from "../fixture/local"
 import { directory, json } from "../fixture/tui-client"
 import { until } from "../fixture/turn"
 
+test("keeps company grants in API order despite favorites and resolves a unique legacy model", async () => {
+  const first = "same~ts-aaaaaaaaaaaaaaaaaaaaaaaa"
+  const second = "same~ts-bbbbbbbbbbbbbbbbbbbbbbbb"
+  const third = "single~ts-cccccccccccccccccccccccc"
+  const providerID = "travelSky"
+  await using setup = await renderLocal({
+    config: { experimental: { "new-designs": true } },
+    models: [
+      { ...model(first), providerID, modelID: "same", name: "Zeta" },
+      { ...model(second), providerID, modelID: "same", name: "Alpha" },
+      { ...model(third), providerID, modelID: "single", name: "Unique" },
+    ],
+    preferences: { favorite: [{ providerID, modelID: second }], recent: [{ providerID, modelID: "single" }] },
+    fetch: (url) => {
+      if (url.pathname === "/api/provider")
+        return json({ location: { directory }, data: [{ id: providerID, name: "TravelSky", activation: "enabled" }] })
+    },
+  })
+  expect(setup.local.model.current()).toEqual({ providerID, modelID: third })
+  setup.dialog.replace(() => <DialogModel />)
+  await setup.renderOnce()
+  const frame = setup.captureCharFrame()
+  expect(frame).toMatch(/Zeta[\s\S]*Alpha[\s\S]*Unique/)
+  setup.local.model.set({ providerID, modelID: second })
+  expect(setup.local.model.current()).toEqual({ providerID, modelID: second })
+})
+
 test("lists models of a provider declared only in config", async () => {
   await using setup = await renderLocal({
     config: { experimental: { "new-designs": true } },

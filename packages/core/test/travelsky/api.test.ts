@@ -67,6 +67,7 @@ describe("Tempo v2 transport", () => {
     expect(providers).toHaveLength(1)
     expect(providers[0].models).toEqual([
       {
+        selection: expect.stringMatching(/^dsv4-flash~ts-[0-9a-f]{24}$/),
         id: "dsv4-flash",
         name: "DeepSeek",
         baseURL: "https://models.example/v1",
@@ -92,6 +93,24 @@ describe("Tempo v2 transport", () => {
     )
     expect(provider.apiKey).toBeUndefined()
     expect(provider.models[1].apiKey).toBeUndefined()
+  })
+
+  test("keeps grants stable across reordering, renames, rotation and removal", () => {
+    const rows = [
+      { id: 1, provider: "A", model: "same", title: "Z", apiBase: "https://a.example", apiKey: "first" },
+      { id: 2, provider: "A", model: "same", title: "A", apiBase: "https://a.example", apiKey: "second" },
+      { id: 1, provider: "B", model: "same", title: "Z", apiBase: "https://b.example", apiKey: "third" },
+    ]
+    const parse = (data: unknown[]) => TempoModels.normalizePolicy({ data }, "https://tempo.example")[0].models
+    const models = parse(rows)
+    expect(models.map((model) => model.apiKey)).toEqual(["first", "second", "third"])
+    const keys = models.map((model) => model.selection)
+    expect(new Set(keys).size).toBe(3)
+    expect(parse([...rows].reverse()).map((model) => model.selection)).toEqual([...keys].reverse())
+    expect(parse([{ ...rows[1], title: "New", apiKey: "new" }])[0].selection).toBe(keys[1])
+    expect(
+      TempoModels.normalizePolicy({ data: [rows[0], { ...rows[0], apiKey: "conflict" }] }, "https://tempo.example"),
+    ).toEqual([])
   })
 
   test("retains nested provider inventories and model overrides", () => {

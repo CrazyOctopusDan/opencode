@@ -1,6 +1,9 @@
 export * as TempoModels from "./models.js"
 
+import { createHash } from "node:crypto"
+
 type PolicyModel = {
+  selection: string
   id: string
   name: string
   baseURL?: string
@@ -39,7 +42,7 @@ function asArray(value: unknown) {
   return []
 }
 
-function normalizeModel(item: Record<string, unknown>) {
+function normalizeModel(item: Record<string, unknown>, provider: string, fallback: string) {
   const companyRow = typeof item.provider === "string" || typeof item.apiBase === "string"
   const model = [item.model, item.model_id, item.modelId, item.modelCode, item.code].find(
     (value) => typeof value === "string" && value.length > 0,
@@ -77,7 +80,14 @@ function normalizeModel(item: Record<string, unknown>) {
     typeof completionMax === "number" && Number.isFinite(completionMax) && completionMax > 0
       ? Math.floor(completionMax)
       : undefined
+  // The catalog key identifies an entitlement, not the upstream model. Never include rotating credentials.
+  const row =
+    typeof item.id === "string" && item.id ? item.id : Number.isSafeInteger(item.id) ? String(item.id) : undefined
+  const source = typeof item.provider === "string" ? item.provider : undefined
+  const identity = JSON.stringify([provider, source, id, row, row ? undefined : (baseURL ?? fallback)])
+  const suffix = createHash("sha256").update(identity).digest("hex").slice(0, 24)
   return {
+    selection: id + "~ts-" + suffix,
     id,
     name: typeof title === "string" ? title : id,
     ...(baseURL ? { baseURL } : {}),
@@ -92,26 +102,36 @@ function hasModel(input: PolicyModel | undefined): input is PolicyModel {
 }
 
 function normalizeProvider(item: Record<string, unknown>, fallbackBaseURL: string): PolicyProvider | undefined {
-  const providerID = [item.id, item.provider_id, item.providerId, item.vendor, item.channel].find(
-    (value) => typeof value === "string" && value.length > 0,
-  )
+  const providerID = [
+    Number.isSafeInteger(item.id) ? String(item.id) : item.id,
+    item.provider,
+    item.provider_id,
+    item.providerId,
+    item.vendor,
+    item.channel,
+  ].find((value) => typeof value === "string" && value.length > 0)
   const providerName = [item.name, item.providerName, item.vendorName].find(
     (value) => typeof value === "string" && value.length > 0,
   )
-  const rawURL = [item.baseURL, item.baseUrl, item.base_url, item.api, item.url].find(
+  const rawURL = [item.apiBase, item.baseURL, item.baseUrl, item.base_url, item.api, item.url].find(
     (value) => typeof value === "string" && value.length > 0,
   )
   const baseURL = typeof rawURL === "string" ? rawURL : fallbackBaseURL
   const apiKey = typeof item.apiKey === "string" && item.apiKey.length > 0 ? item.apiKey : undefined
 
   const modelsSource = (item.models ?? item.modelList ?? item.model_list ?? item.children) as unknown
+  const channel = typeof providerID === "string" ? providerID : "tempo"
   const models = asArray(modelsSource)
-    .map((entry) => (entry && typeof entry === "object" ? normalizeModel(entry as Record<string, unknown>) : undefined))
+    .map((entry) =>
+      entry && typeof entry === "object"
+        ? normalizeModel(entry as Record<string, unknown>, channel, baseURL)
+        : undefined,
+    )
     .filter(hasModel)
   if (models.length === 0) return
 
   return {
-    id: typeof providerID === "string" ? providerID : "tempo",
+    id: channel,
     name: typeof providerName === "string" ? providerName : "Tempo",
     baseURL,
     ...(apiKey ? { apiKey } : {}),
@@ -120,73 +140,47 @@ function normalizeProvider(item: Record<string, unknown>, fallbackBaseURL: strin
 }
 
 export function normalizePolicy(payload: unknown, baseURL: string): PolicyProvider[] {
-  const fallbackBaseURL = baseURL
-  const sources = [payload]
-  if (payload && typeof payload === "object") {
-    const obj = payload as Record<string, unknown>
-    sources.push(obj.data, obj.result, obj.payload)
-  }
-
-  const direct = sources
-    .flatMap((source) => asArray(source))
-    .map((item) => {
-      if (!item || typeof item !== "object") return
-      const raw = item as Record<string, unknown>
-      return normalizeProvider(raw, fallbackBaseURL)
-    })
-    .filter((item): item is PolicyProvider => !!item)
-  if (direct.length > 0) return direct
-
-  const rows = sources
-    .flatMap((source) => asArray(source))
-    .filter((item): item is Record<string, unknown> => !!item && typeof item === "object")
-    .filter(
-      (item) => typeof item.provider === "string" || typeof item.apiBase === "string" || typeof item.model === "string",
+  const obj = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : undefined
+  // asArray already unwraps data. Expanding both envelopes duplicates every returned entitlement.
+  const rows = [payload, obj?.result, obj?.payload].map(asArray).find((items) => items.length) ?? []
+  const company = rows.some(
+    (item) =>
+      item && (typeof item.provider === "string" || typeof item.apiBase === "string" || typeof item.model === "string"),
+  )
+  const providers: PolicyProvider[] = []
+  let flat: PolicyProvider | undefined
+  for (const item of rows) {
+    if (!item || typeof item !== "object") continue
+    if (item.models ?? item.modelList ?? item.model_list ?? item.children) {
+      const nested = normalizeProvider(item, baseURL)
+      if (nested) providers.push(nested)
+      flat = undefined
+      continue
+    }
+    if (
+      company &&
+      typeof item.provider !== "string" &&
+      typeof item.apiBase !== "string" &&
+      typeof item.model !== "string"
     )
-
-  if (rows.length > 0) {
-    const grouped = new Map<string, PolicyModel>()
-    const urls = new Set<string>()
-    for (const row of rows) {
-      const baseURL = typeof row.apiBase === "string" && row.apiBase.length > 0 ? row.apiBase : fallbackBaseURL
-      urls.add(baseURL)
-      const model = normalizeModel(row)
-      if (!model) continue
-      const current = grouped.get(model.id)
-      if (current) {
-        if (!current.baseURL) current.baseURL = model.baseURL ?? baseURL
-        if (!current.apiKey && current.baseURL === (model.baseURL ?? baseURL)) current.apiKey = model.apiKey
-        continue
-      }
-      grouped.set(model.id, {
-        ...model,
-        baseURL: model.baseURL ?? baseURL,
-      })
+      continue
+    const model = normalizeModel(item, "travelSky", baseURL)
+    if (!model) continue
+    if (!flat) {
+      flat = { id: "travelSky", name: "travelSky", baseURL, models: [] }
+      providers.push(flat)
     }
-    const models = [...grouped.values()]
-    if (models.length > 0) {
-      return [
-        {
-          id: "travelSky",
-          name: "travelSky",
-          baseURL: urls.size === 1 ? [...urls][0] : fallbackBaseURL,
-          models,
-        },
-      ]
-    }
+    flat.models.push(model)
   }
+  // Without a distinct row ID or endpoint, choosing either key would silently select someone else's route.
+  const counts = new Map<string, number>()
+  for (const { models } of providers)
+    for (const model of models) counts.set(model.selection, (counts.get(model.selection) ?? 0) + 1)
+  return providers
+    .map((provider) => ({ ...provider, models: provider.models.filter((model) => counts.get(model.selection) === 1) }))
+    .filter((provider) => provider.models.length)
+}
 
-  const list = sources.flatMap((source) => asArray(source))
-  const flatModels = list
-    .map((item) => (item && typeof item === "object" ? normalizeModel(item as Record<string, unknown>) : undefined))
-    .filter(hasModel)
-  if (flatModels.length === 0) return []
-  return [
-    {
-      id: "tempo",
-      name: "Tempo",
-      baseURL: fallbackBaseURL,
-      models: flatModels,
-    },
-  ]
+export function wireID(selection: string) {
+  return selection.replace(/~ts-[0-9a-f]{24}$/, "")
 }

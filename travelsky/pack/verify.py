@@ -133,6 +133,8 @@ def verify():
         require(win and args.embedded and not args.desktop, "only for the intermediate Windows CLI")
     if win and not args.before_redist:
         binaries.append(args.cli / "vcruntime140.dll")
+        require((args.cli / "opencode-portable").is_file(), "missing standalone CLI portable marker")
+        require((args.cli / "data/README.txt").is_file(), "missing standalone CLI bootstrap directory")
     if args.embedded:
         embedded(root, cli, arch, win, "musl" in flags, None if args.before_redist else cli.parent)
     if args.desktop:
@@ -148,7 +150,8 @@ def verify():
                     for ext in ("txt", "spans"):
                         path = app / "i18n" / (locale["id"] + "." + ext)
                         require(path.is_file() and (ext == "txt" or path.stat().st_size), f"missing {path}")
-            require((app / "data/README.txt").is_file(), "missing portable data marker")
+            require((app / "opencode-portable").is_file(), "missing portable marker")
+            require((app / "data/README.txt").is_file(), "missing portable data directory")
             resources = app
         else:
             binaries.append(app / "bin/opencode")

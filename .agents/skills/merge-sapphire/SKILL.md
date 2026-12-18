@@ -32,6 +32,8 @@ Use for upstream updates to `dev-sapphire`. Read the repository's current `AGENT
 - Check the actual metric payload `toolVersion` in `packages/core/src/travelsky/metric.ts` against the source release and merged root/Core/CLI versions. Keep it a release short version within the backend's 15-character limit, without a dev suffix; retain empty `ideVersion`. Run its version regression test. Do not truncate a version that exceeds the contract.
 
 - Test the real CLI login, run, logout and service entrypoints with an isolated profile and synthetic company endpoint. Confirm anonymous loopback access fails, token export/import is blocked, model secrets stay private and re-login refreshes existing model routes. Check transient network failure separately from expired credentials.
+- Exercise two grants with the same wire model under one provider and another under a different provider. Check response order, stable selection after reordering, per-row limits, endpoint, credentials, revocation and ambiguous history. Check the original wire model in generation and reporting.
+- For Windows data moves, check the packaged CLI and Desktop against one fixed bootstrap. Exercise concurrent use, old overrides, an existing target, WAL-only history, attachments and settings, interrupted pointer replacement, a missing drive and restart. Record synthetic pointer checks, actual helper execution and interactive cross-drive migration separately.
 - For a requested second review, use the authorized company tool from an empty directory with only a synthetic description, repository access, tools, MCP and session persistence disabled. Keep its findings separate from observed results. Do not disclose internal code, credentials, hostnames or paths.
 
 ## Packaging audit

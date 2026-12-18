@@ -21,6 +21,9 @@ foreach ($target in 'windows-x64-baseline', 'windows-x64', 'windows-arm64') {
         throw "Untrusted redistributable for $arch"
     }
     Copy-Item -LiteralPath $dll.FullName -Destination "$folder/vcruntime140.dll"
+    New-Item -ItemType Directory -Path "$folder/data" | Out-Null
+    Copy-Item travelsky/pack/windows.txt "$folder/data/README.txt"
+    Set-Content -LiteralPath "$folder/opencode-portable" -Value '1' -Encoding ascii
     python travelsky/pack/verify.py $target $folder
     Compress-Archive -Path "$folder/*" -DestinationPath "$archives/$zip" -Force
 }

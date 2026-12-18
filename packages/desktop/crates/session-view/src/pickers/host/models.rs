@@ -57,6 +57,15 @@ pub(super) fn model_items(pk: &Pickers, current: &str) -> Vec<Item> {
     let provider_filter = pk.provider_filter.as_deref();
     let matches_provider = |m: &Model| provider_filter.is_none_or(|p| m.provider() == p);
     let searching = !pk.search.text.trim().is_empty();
+    // Company rows are independent grants. Keep server order even for equal names and recent picks.
+    if pk.catalog.models.iter().all(|m| m.provider() == "travelSky") {
+        let rows = pk.catalog.models.iter()
+            .filter(|m| matches_provider(m) && (pk.visible(m) || (searching && pk.discoverable_in_search(m))))
+            .filter(|m| !searching || score_model(&pk.search.text, m).is_some())
+            .map(|m| item(m, m.provider(), &m.group, false))
+            .collect();
+        return workspace::apply_workspace_grouping(pk, rows);
+    }
     let (favorites, recent, raw_groups) = if searching {
         let visible_hits: Vec<(i64, &Model)> = pk.catalog.models.iter()
             .filter(|m| !m.is_speed() && pk.visible(m) && matches_provider(m))

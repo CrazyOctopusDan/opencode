@@ -226,6 +226,8 @@ impl Feature<App> for SettingsFeature {
     }
 
     fn register(&self, builder: &mut KernelBuilder<App>) {
+        #[cfg(windows)]
+        builder.register_slot(&super::data_location::LOCATION);
         builder
             .register_slot(&SETTINGS_SCREEN)
             .register_slot(&SETTINGS_PAGES)

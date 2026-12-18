@@ -17,7 +17,7 @@
 | --- | --- | --- |
 | Tempo 协议 | 登录使用 SM2，`auth/login` 请求保留 `username/enPasswd/plugin: OpenCode`；`llm/list` 保留 `plugin: open-code`。模型/上报使用同一配置主机和 `crowd.token_key` Cookie。支持 prod/dev/custom 主机及末尾 `/ai/data/api` 归一化。 | `packages/core/src/travelsky/api.ts`、`packages/cli/src/server-process.ts`、`packages/server/src/options.ts` |
 | 登录状态 | 使用原生 Credential 持久化公司 token、用户名、主机与有效期。到期或明确的 Tempo 失效响应返回未登录；短暂网络失败不误判为凭据失效，不放开普通 provider。明确失效合同为 `success=false`、`code=401`（数字或字符串）及 `message` 以 `token校验失败，失败原因` 开头。 | `packages/core/src/travelsky/auth.ts`、`packages/core/src/travelsky/api.ts` |
-| 模型授权 | 企业模式只暴露授权的 TravelSky provider/models。使用公司 `model` 字段作为真实模型标识，不能误用数据库 `id`；保留每个模型的 URL/key/context/output 限制。重新登录或刷新后，列表和实际执行都使用新配置，包括已经解析的模型路由。 | `packages/core/src/travelsky/models.ts`、`packages/core/src/plugin/provider/travelsky.ts` |
+| 模型授权 | 企业模式只暴露授权的 TravelSky provider/models。保持接口顺序。按 provider、原始模型和授权行 ID 生成选择键，缺少行 ID 时以端点补足。按同一授权行取 URL、key 和上下文限制，推理和上报始终使用原始 `model`。完整身份仍重复时排除冲突行，历史裸模型名仅在唯一匹配时可用。重新登录或刷新后，列表和实际执行都使用新配置，包括已经解析的模型路由。 | `packages/core/src/travelsky/models.ts`、`packages/core/src/plugin/provider/travelsky.ts` |
 | 模型提示词 | DeepSeek/dsv4、Qwen/QwQ/Tongyi、GLM、MiniMax 的补充行为接入原生提示词，保留当前平台的 system/tool 合同。 | `packages/core/src/travelsky/prompt.ts`、`packages/core/src/travelsky/prompts/` |
 | CLI | default/run/mini 执行前检查企业登录；复用有效凭据，交互登录支持重试/退出，非交互缺凭据给出可执行的提示。`auth login/logout` 使用企业 API；保留原生服务连接凭据。 | `packages/cli/src/travelsky.ts`、`packages/cli/src/commands/handlers/` |
 | Rune 登录门禁 | 当前服务通过本地认证后检查公司状态。未登录隐藏主界面和快捷操作，失效、重连及切换服务时重新检查。未授权的远程服务和 Web 端不接收公司密码。 | `packages/desktop/apps/desktop/src/workspace/servers/travelsky.rs`、`shell/view/mod.rs`、`shell/input/keys.rs` |
@@ -41,14 +41,16 @@
 
 | 目标 | 交付入口 | 验收重点 |
 | --- | --- | --- |
-| Windows CLI | `travelsky/pack/cli.sh windows` 后运行 `redist.ps1`，x64、x64-baseline、arm64 ZIP | 同目录的 `opencode.exe` 与微软签名的 `vcruntime140.dll`。检查 PE 普通和延迟导入，尤其是内嵌 FFF、Iroh。 |
+| Windows CLI | `travelsky/pack/cli.sh windows` 后运行 `redist.ps1`，x64、x64-baseline、arm64 ZIP | 同目录的 `opencode.exe`、微软签名的 `vcruntime140.dll`、`opencode-portable` 和 `data/README.txt`。检查 PE 普通和延迟导入，尤其是内嵌 FFF、Iroh。 |
 | Windows 桌面 | `windows.ps1` 包装 `apps/installer/scripts/package.ps1`，x64/arm64 解压 ZIP 及 setup | 运行 `win-unpacked/opencode-desktop.exe`。核对同次构建的 DLL、i18n、sidecar、版本文件、运行库、便携标记。setup 不加标记。 |
 | Linux CLI | `travelsky/pack/cli.sh linux`，x64、x64-baseline、arm64 及对应 musl tar.gz | 核对架构、解释器、可执行权限、原生模块及各自运行库下限。 |
 | Linux 桌面 | `linux.sh` 调用 `apps/desktop/scripts/package-linux.sh`，x64/arm64 AppImage、tar.zst、deb、rpm | 解压后从任意工作目录运行 `bin/opencode`，同树包含 `share/opencode/opencode-cli` 和版本文件。独立验证 AppImage 无 FUSE 入口。 |
 
 - 从本次源码读取 Bun、Node 和 Rust 工具链。以 dev 的锁为起点用 Bun 重算，保留 Core 的 `sm-crypto`、`jsbn`，做冻结安装。Cargo 命令仅在 `packages/desktop` 运行。打包副本用 `apps/desktop/scripts/set-crate-version.sh` 注入发布版本，不提交临时 Cargo 版本变更。
 - 完整 CLI 先构建同版 Rune Web，本地 `--skip-web-ui` 产物须标明不含 Web。每个目标独立输出，核对实际嵌入的 OpenTUI、PTY、FFF、Iroh、watcher 和 ripgrep。打包用 `OPENCODE_RUNE_CLI_BIN` 显式注入，比较独立包、随包 CLI、启动后暂存副本的 SHA-256。缺少 sidecar 时不回退到 PATH 或另一个发行版。
-- Windows 仅在 exe 同级有 `data/` 时启用便携模式。Rune 目录在 `data/desktop`，XDG 数据、配置、缓存及注册分别位于 `data/share|config|cache|state`，临时目录在 `data/tmp`。目录不可写时明确报错，禁止回退 C 盘。保留 Windows Git 长路径和 CLI 指纹隔离。系统凭据、外部工具与用户项目遵循各自存储策略。升级前按 [便携说明](pack/windows.txt) 退出并停止旧服务，保留 data。
+- Windows 两种 ZIP 均以程序旁的 `data/` 为固定引导目录。旧包仅有该目录也兼容，有 `opencode-portable` 却丢失目录时拒绝启动。安装版在 `%LOCALAPPDATA%/OpenCode-Sapphire` 引导，迁移前沿用原位置。独立 CLI 在分开的目录解压时可将 `OPENCODE_PORTABLE_HOME` 指向桌面原始引导目录。共用时务必指向引导目录，不能直接指向新数据树。
+- Windows「设置 → 偏好设置 → 数据存放位置」显示、打开当前路径。选择本地父目录后在其中新建 `OpenCodeData`。完成退出、停服、实例锁及数据库占用检查后，先复制到目标盘临时目录，校验源文件清单、目标摘要和副本 SQLite/WAL，最后替换引导目录的 `location.json`。保留原数据。现有目标、重解析点、已有外部库或配置冲突、磁盘缺失、标识不匹配均应阻止相应操作。
+- 数据根内 `desktop` 存放 Rune 数据，`share/config/cache/state` 下的 `opencode` 存放 CLI 数据、配置、缓存和注册，`tmp` 用于临时文件。不得搬运整个用户目录或系统凭据。第三方工具、Windows、共享浏览器和用户项目仍可自行选址。升级前按 [便携说明](pack/windows.txt) 停止旧服务，备份引导目录和活动数据树，保留 Windows Git 长路径及 CLI 指纹隔离。
 - Linux 桌面构建的 glibc 上限为 2.31。2.6.3 的 x64 GNU CLI 内嵌 Iroh 需要 2.34，FFF 需要 2.30，PTY 需要 2.29。Iroh 在远程机器功能中按需加载。不得据主程序的 ELF 版本断定所有功能兼容 2.31。需在最低目标发行版验证基本功能、可选模块失败时的行为及较新系统上的远程功能。
 
 ## 验证入口与完成标准
@@ -57,8 +59,9 @@
 
 | 工作目录 | 聚焦命令 |
 | --- | --- |
-| `packages/core` | `bun run script/test.ts test/travelsky test/session-runner.test.ts test/session-model-request-hooks.test.ts test/session-runner-message.test.ts test/git.test.ts test/model-resolver.test.ts` |
-| `packages/cli` | `bun test test/travelsky.test.ts test/auth.test.ts test/mini.test.ts test/run/archived.test.ts test/run/process.test.ts test/updater-install.test.ts` |
+| `packages/core` | `bun run script/test.ts test/travelsky test/session-runner.test.ts test/session-model-request-hooks.test.ts test/session-runner-message.test.ts test/git.test.ts test/model-resolver.test.ts test/model.test.ts` |
+| `packages/tui` | `bun test test/component/dialog-model.test.tsx` |
+| `packages/cli` | `bun test test/portable.test.ts test/travelsky.test.ts test/auth.test.ts test/mini.test.ts test/run/archived.test.ts test/run/process.test.ts test/updater-install.test.ts` |
 | `packages/server` | `bun test test/travelsky.test.ts` |
 | `packages/protocol` | `bun test test/experimental-identifiers.test.ts` |
 | `packages/desktop` | `cargo metadata --locked --format-version 1`、`cargo check --locked -p opencode-desktop`，再使用实际操作系统的打包入口。 |
@@ -66,6 +69,12 @@
 公司工具 QoderCLI 本次复核使用脱敏场景，未读仓库。采纳的建议包括检查本地认证和公司授权分离、随包原生模块及运行库、sidecar 和缓存版本、免安装相对路径、最低系统基线和发布边界。通用 WebView 假设不适用于当前 Rune 桌面。评审意见不作为实机通过证据。
 
 从最终归档新解压后执行 `travelsky/pack/verify.py`，构建机增加 `--embedded`。在独立配置下执行 `smoke.py` 检查进程、匿名拒绝、已认证的服务和公司状态、暂存副本。另在没有开发工具和预装 VC 运行库的 Windows 普通账号及目标 Linux 系统，验收启动、目录迁移、真实原生模块加载、登录、退出、失效、连接恢复、系统凭据库和窗口布局。分别记录合成服务、真实公司系统、归档检查及原生启动结果。
+
+## 2026-12-18 数据位置与模型授权复核
+
+- 在本地合并提交 `b6431cd371` 上继续修改。根检查完成 35 项，聚焦测试 Core 458、Server 1、TUI 12、CLI 83 通过，6 项 Windows 专属测试在 Mac 跳过。CLI 运行测试使用包内临时 HOME 和 TMPDIR，子进程从该目录解析 Bun 预加载依赖。
+- macOS 原生 CLI 通过回环模拟接口登录，按输入顺序列出同模型的三个授权，逐个执行后核对各自端点、凭据、原始模型和 2.6.3 统计，拒绝歧义历史及注销后请求。独立的 QoderCLI 复核采用空目录和合成示例，采纳启动锁、WAL 校验、按行授权和禁止跨行重试等建议。
+- 在 Mac 调用实际 Rust 迁移库，以隔离目录和可注入失败的本机改名操作核实双库 WAL、设置、附件、长路径、损坏、断盘、切换失败与再次迁移。Windows 打包脚本补充已解压应用的启动拒绝、迁移助手及重启演练，未执行 Windows 原生流程。四份新版 x64 交叉构建归档回解校验通过。无 Windows 或 Linux 实机、D/E 跨盘及真实企业验收结论。
 
 ## 2026-12-18 本地验证
 

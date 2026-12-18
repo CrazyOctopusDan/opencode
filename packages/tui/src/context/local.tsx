@@ -56,7 +56,10 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
     )
 
     function findModel(model: ModelPreferenceModel) {
-      return modelIndex().get(modelPreferenceKey(model))
+      const exact = modelIndex().get(modelPreferenceKey(model))
+      if (exact || model.providerID !== "travelSky" || /~ts-[0-9a-f]{24}$/.test(model.modelID)) return exact
+      const matches = models()?.filter((item) => item.providerID === model.providerID && item.modelID === model.modelID)
+      if (matches?.length === 1) return matches[0]
     }
 
     function isModelValid(model: ModelPreferenceModel) {
@@ -267,7 +270,11 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
               : undefined),
         )
         const info = findModel(model)
-        return { ...model, variant: info?.variants.some((item) => item.id === variant) ? variant : undefined }
+        return {
+          ...model,
+          modelID: info?.id ?? model.modelID,
+          variant: info?.variants.some((item) => item.id === variant) ? variant : undefined,
+        }
       }
 
       function durableSelection(sessionID: string): ModelSelection | undefined {
@@ -288,9 +295,10 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           selectionState.selectionBySessionAgent[sessionID]?.[current.id] ??
           (!session?.agent || session.agent === current.id ? durableSelection(sessionID) : undefined)
         if (selected) {
-          const info = models()?.find((item) => item.providerID === selected.providerID && item.id === selected.modelID)
+          const info = findModel(selected)
           return {
             ...selected,
+            modelID: info?.id ?? selected.modelID,
             variant:
               !info || info.variants.some((variant) => variant.id === selected.variant) ? selected.variant : undefined,
           }

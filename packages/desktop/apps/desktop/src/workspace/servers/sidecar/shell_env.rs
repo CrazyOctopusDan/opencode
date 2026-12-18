@@ -180,12 +180,16 @@ pub(super) fn saved_service_env(
     let text = std::fs::read_to_string(config_dir.join(name)).ok()?;
     let mut saved = serde_json::from_str::<SavedServiceConfig>(&text).ok()?.env?;
     #[cfg(windows)]
-    if base_env.contains_key("OPENCODE_PORTABLE_ROOT") {
+    saved.retain(|key, _| !matches!(key.to_ascii_uppercase().as_str(),
+        "OPENCODE_PORTABLE_HOME" | "OPENCODE_PORTABLE_ROOT" | "LOCALAPPDATA" | "OPENCODE_MOVE_REQUEST"));
+    #[cfg(windows)]
+    if lookup_env(Some(base_env), "OPENCODE_PORTABLE_ROOT").is_some() {
         // A copied service configuration can still name the previous drive.
         saved.retain(|k, _| {
             !matches!(
                 k.to_ascii_uppercase().as_str(),
-                "XDG_CONFIG_HOME" | "XDG_DATA_HOME" | "XDG_CACHE_HOME" | "TEMP" | "TMP" | "TMPDIR" | "RUNE_DIRS_ROOT" | "OPENCODE_PORTABLE_ROOT"
+                "XDG_CONFIG_HOME" | "XDG_DATA_HOME" | "XDG_CACHE_HOME" | "TEMP" | "TMP" | "TMPDIR" | "RUNE_DIRS_ROOT"
+                    | "OPENCODE_DB" | "OPENCODE_CONFIG" | "OPENCODE_CONFIG_DIR" | "OPENCODE_TEST_HOME"
             )
         });
     }

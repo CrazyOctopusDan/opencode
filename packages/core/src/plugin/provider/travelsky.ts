@@ -21,22 +21,26 @@ export const TravelSkyPlugin = define({
     yield* ctx.provider.transform((providers) => {
       for (const item of providers.list()) providers.remove(item.provider.id)
       if (!loaded.current.status.authenticated) return
-      const models = new Map(
-        loaded.current.models.flatMap((provider) =>
-          provider.models.map((model) => [model.id, { ...model, baseURL: model.baseURL ?? provider.baseURL }] as const),
-        ),
+      const models = loaded.current.models.flatMap((provider) =>
+        provider.models.map((model) => ({ ...model, baseURL: model.baseURL ?? provider.baseURL })),
       )
-      if (models.size === 0) return
+      if (!models.length) return
+      const titles = new Set<string>()
+      const repeated = new Set<string>()
+      for (const model of models) {
+        if (titles.has(model.name)) repeated.add(model.name)
+        titles.add(model.name)
+      }
       providers.update("travelSky", (provider) => {
         provider.name = "TravelSky"
         provider.activation = "enabled"
         provider.package = "@opencode/ai/providers/openai-compatible"
         provider.settings = { provider: "travelSky" }
       })
-      for (const model of models.values()) {
-        providers.models.update("travelSky", model.id, (draft) => {
+      for (const model of models) {
+        providers.models.update("travelSky", model.selection, (draft) => {
           draft.modelID = Model.ID.make(model.id)
-          draft.name = model.name
+          draft.name = repeated.has(model.name) ? model.name + " · " + model.selection.slice(-8) : model.name
           draft.family = Model.Family.make(TravelSkyPrompt.family(model) ?? model.id.toLowerCase())
           draft.capabilities = { tools: true, input: ["text", "image", "pdf"], output: ["text"] }
           draft.limit = { context: model.contextLength ?? 32_000, output: model.maxTokens ?? 8_192 }
@@ -51,7 +55,7 @@ export const TravelSkyPlugin = define({
         if (event.model.providerID !== "travelSky") return
         const model = loaded.current.models
           .flatMap((provider) => provider.models)
-          .find((model) => model.id === event.model.id)
+          .find((model) => model.selection === event.model.id)
         const template = model && TravelSkyPrompt.instructions(model)
         if (template && !(yield* ctx.agent.get({ agentID: event.agent })).data.system)
           event.system.push(SystemPart.make(template))

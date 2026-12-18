@@ -2,6 +2,8 @@
 
 pub use opencode_feature_settings::*;
 
+#[cfg(windows)]
+mod data_location;
 mod feature;
 pub(crate) mod split;
 mod updater_fallback;
@@ -632,6 +634,8 @@ impl SettingsHost for App {
 }
 
 pub(super) fn before_settings_open_app(s: &mut App) {
+    #[cfg(windows)]
+    data_location::reset(s);
     s.clear_header_launch();
     s.close_picker(false);
     s.close_switcher(false);

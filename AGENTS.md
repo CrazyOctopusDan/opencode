@@ -8,6 +8,8 @@
 
 - For a requested `dev-sapphire` update, follow [merge-sapphire](.agents/skills/merge-sapphire/SKILL.md) and the [enterprise baseline](travelsky/changes-baseline.md). Record the source and target commits, previous merge parents and release tag divergence. Preserve local work and merge the verified dev snapshot.
 - Keep local service authentication separate from company login. Only send Desktop passwords to the authenticated local sidecar. Keep company credentials out of generic imports, exports, model listings, logs and reviews. Use isolated synthetic services for acceptance.
+- Preserve the order and distinct grants of the company catalog. Use the selected grant for authorization and routing, and its original model for inference and reporting. Reject ambiguous legacy references.
+- Windows Desktop, the sidecar and the standalone CLI must lock the same profile bootstrap before resolving its data root. Migrate only stopped, owned data into a fresh directory. Verify the copy and SQLite WAL before publishing the pointer, retain the original and fail closed when the selected disk is unavailable.
 - Build the CLI and Rune Desktop at one release version. Compare the actual embedded native modules, CLI and staged sidecar after extraction. Check Windows portable data and temporary directories on the app drive, app-local VC runtime dependencies, and Linux executable modes, relative resources and per-module ABI requirements.
 - Record compilation, archive inspection and clean target-system launches separately. Preserve upstream release restrictions. Fork packaging produces artifacts only. Push, tags, CI dispatch, signing and publication each require explicit authorization.
 

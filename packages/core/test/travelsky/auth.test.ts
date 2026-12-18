@@ -69,6 +69,34 @@ describe("TravelSky durable authentication", () => {
     }).pipe(Effect.provide(input.layer))
   })
 
+  it.effect("resolves nested grants by provider and never forwards its key to an overridden endpoint", () => {
+    const input = fixture()
+    input.state.models = {
+      data: {
+        providers: [
+          { id: "first", baseURL: "https://first.example", apiKey: "first-key", models: [{ id: "same" }] },
+          {
+            id: "second",
+            baseURL: "https://second.example",
+            apiKey: "second-key",
+            models: [{ id: "same", baseURL: "https://override.example" }],
+          },
+        ],
+      },
+    }
+    return Effect.gen(function* () {
+      const auth = yield* TravelSkyAuth.Service
+      yield* auth.login({ username: "user", password: "password" })
+      const snapshot = yield* auth.snapshot()
+      const selections = snapshot.models.flatMap((provider) => provider.models.map((model) => model.selection))
+      expect(new Set(selections).size).toBe(2)
+      expect(selections.map((id) => TravelSkyAuth.route(snapshot, { providerID: "travelSky", id }))).toEqual([
+        { baseURL: "https://first.example", apiKey: "first-key" },
+        { baseURL: "https://override.example", apiKey: undefined },
+      ])
+    }).pipe(Effect.provide(input.layer))
+  })
+
   it.effect("keeps last good models on transient failure but removes credentials on explicit expiry", () => {
     const input = fixture()
     return Effect.gen(function* () {

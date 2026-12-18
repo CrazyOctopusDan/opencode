@@ -164,6 +164,12 @@ function DialogConnectedModels(props: {
 
   const options = createMemo(() => {
     const needle = query().trim()
+    if (modelOptions().every((option) => option.providerID === "travelSky")) {
+      if (!needle) return modelOptions()
+      return modelOptions().filter(
+        (option) => fuzzysort.single(needle, option.title) || fuzzysort.single(needle, option.value.modelID),
+      )
+    }
     if (needle)
       return prioritizeFavorites(
         sortModelOptions(

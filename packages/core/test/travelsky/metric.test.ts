@@ -17,7 +17,10 @@ const assistant = SessionMessage.Assistant.make({
   id: SessionMessage.ID.make("msg_assistant"),
   type: "assistant",
   agent: Agent.ID.make("build"),
-  model: Model.Ref.make({ providerID: Provider.ID.make("travelSky"), id: Model.ID.make("dsv4") }),
+  model: Model.Ref.make({
+    providerID: Provider.ID.make("travelSky"),
+    id: Model.ID.make("dsv4~ts-1234567890abcdef12345678"),
+  }),
   content: [{ type: "text", text: "Updated." }],
   finish: "stop",
   time: { created: DateTime.makeUnsafe(1), completed: DateTime.makeUnsafe(2) },

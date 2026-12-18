@@ -1,5 +1,6 @@
 export * as TravelSkyMetric from "./metric.js"
 
+import { TempoModels } from "./models.js"
 import path from "node:path"
 import type { FileDiff } from "@opencode/schema/file-diff"
 import type { SessionMessage } from "@opencode/schema/session-message"
@@ -69,7 +70,7 @@ export function build(input: {
   return {
     id: last.id,
     generation: {
-      modelName: last.model.id,
+      modelName: TempoModels.wireID(last.model.id),
       promptName: rows[0].agent,
       generatedLines: totals.added,
       adoptedLines: totals.added,

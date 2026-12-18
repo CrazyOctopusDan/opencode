@@ -193,52 +193,7 @@ impl App {
     }
 }
 
-/// A Windows ZIP opts into portable storage with a data directory next to the launcher.
-/// Run before Rune caches AppDirs or starts the service, including the DLL entrypoint.
 #[cfg(windows)]
-pub(crate) fn prepare_portable() {
-    use std::io::{self, Write};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
-
-    fn prepare() -> io::Result<()> {
-        let root = std::env::current_exe()?.with_file_name("data");
-        if !root.try_exists()? {
-            return Ok(());
-        }
-        for (key, folder) in [
-            ("OPENCODE_PORTABLE_ROOT", ""),
-            ("RUNE_DIRS_ROOT", "desktop"),
-            ("XDG_STATE_HOME", "state"),
-            ("XDG_CONFIG_HOME", "config"),
-            ("XDG_DATA_HOME", "share"),
-            ("XDG_CACHE_HOME", "cache"),
-            ("TEMP", "tmp"),
-            ("TMP", "tmp"),
-            ("TMPDIR", "tmp"),
-        ] {
-            let path = root.join(folder);
-            std::fs::create_dir_all(&path)?;
-            // Existing directories can be read-only. Fail here instead of using the user's profile.
-            let probe = path.join(format!(".write-{}", std::process::id()));
-            let mut file = std::fs::File::create_new(&probe)?;
-            let written = file.write_all(b"1");
-            drop(file);
-            std::fs::remove_file(probe)?;
-            written?;
-            // SAFETY: Windows permits process environment changes. This precedes worker startup.
-            #[allow(unsafe_code)]
-            unsafe { std::env::set_var(key, path) };
-        }
-        Ok(())
-    }
-
-    if let Err(err) = prepare() {
-        let message: Vec<u16> = format!("Cannot initialize portable data. Check write access and free space.\n{err}\0")
-            .encode_utf16()
-            .collect();
-        // SAFETY: both buffers are NUL-terminated and live until the dialog returns.
-        #[allow(unsafe_code)]
-        unsafe { MessageBoxW(std::ptr::null_mut(), message.as_ptr(), windows_sys::core::w!("OpenCode"), MB_ICONERROR) };
-        std::process::exit(1);
-    }
-}
+mod portable;
+#[cfg(windows)]
+pub(crate) use portable::{data_location, legacy_storage, prepare_portable, start_data_migration, validate_data_location};

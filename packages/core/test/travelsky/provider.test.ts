@@ -6,6 +6,7 @@ import { Agent } from "@opencode/schema/agent"
 import { Socket } from "effect/socket"
 import { Location } from "../../src/location"
 import { Session } from "../../src/session"
+import { SessionRunnerModel } from "../../src/session/runner/model"
 import { SessionModelRequest } from "../../src/session/model-request"
 import { SessionModelTransport } from "../../src/session/model-transport"
 import { ModelResolver } from "../../src/model-resolver"
@@ -43,6 +44,27 @@ const http = HttpClient.make((request) => {
                   contextLength: 64000,
                   completionOptions: { maxTokens: 4096 },
                 },
+                ...(rotated
+                  ? []
+                  : [
+                      {
+                        id: "database-id",
+                        provider: "second",
+                        model: "dsv4-flash",
+                        title: "DeepSeek",
+                        apiBase: "https://second.example/v1",
+                        apiKey: "second-key",
+                        contextLength: 16000,
+                      },
+                      {
+                        id: "third-id",
+                        provider: "company",
+                        model: "dsv4-flash",
+                        title: "DeepSeek",
+                        apiBase: "https://third.example/v1",
+                        apiKey: "third-key",
+                      },
+                    ]),
               ],
             },
       ),
@@ -80,9 +102,12 @@ describe("TravelSky provider on the v2 plugin host", () => {
       expect((yield* providers.all()).map((provider) => provider.id)).toEqual([Provider.ID.make("travelSky")])
       expect(yield* integrations.list()).toEqual([])
       const listed = yield* models.available()
-      expect(listed).toHaveLength(1)
+      expect(listed).toHaveLength(3)
+      expect(new Set(listed.map((item) => item.id)).size).toBe(3)
+      expect(new Set(listed.map((item) => item.name)).size).toBe(3)
+      expect(listed[1].limit.context).toBe(16000)
+      expect(yield* models.get(listed[0].providerID, Model.ID.make("dsv4-flash"))).toBeUndefined()
       expect(listed[0]).toMatchObject({
-        id: "dsv4-flash",
         modelID: "dsv4-flash",
         providerID: "travelSky",
         family: "deepseek",
@@ -94,10 +119,16 @@ describe("TravelSky provider on the v2 plugin host", () => {
       const sessions = yield* Session.Service
       const location = yield* Location.Service
       const session = yield* sessions.create({ location: Location.Ref.make({ directory: location.directory }) })
+      const runner = yield* SessionRunnerModel.Service
+      const legacy = {
+        ...session,
+        model: Model.Ref.make({ providerID: listed[0].providerID, id: Model.ID.make("dsv4-flash") }),
+      }
+      expect(Exit.isFailure(yield* runner.select(legacy, () => models.available()).pipe(Effect.exit))).toBe(true)
       const request = {
         sessionID: session.id,
         agent: Agent.ID.make("build"),
-        model: Model.Ref.make({ providerID: Provider.ID.make("travelSky"), id: Model.ID.make("dsv4-flash") }),
+        model: Model.Ref.make({ providerID: Provider.ID.make("travelSky"), id: listed[0].id }),
         kind: "primary" as const,
         headers: {},
       }
@@ -118,23 +149,38 @@ describe("TravelSky provider on the v2 plugin host", () => {
           )
         }),
       )
-      const send = Effect.gen(function* () {
-        const prepared = yield* service.primary({
-          session,
-          agent: request.agent,
-          model: resolved,
-          system: [],
-          messages: [Message.user("Hello")],
-        })
-        return yield* ai.stream(prepared.request, prepared.options).pipe(Stream.runCollect)
-      }).pipe(Effect.provide(AI.layer.pipe(Layer.fresh)), Effect.provideService(HttpClient.HttpClient, wire))
-      expect((yield* send).find((event) => event.type === "finish")?.reason).toBe("stop")
+      const send = (model = resolved) =>
+        Effect.gen(function* () {
+          const prepared = yield* service.primary({
+            session,
+            agent: request.agent,
+            model,
+            system: [],
+            messages: [Message.user("Hello")],
+          })
+          return yield* ai.stream(prepared.request, prepared.options).pipe(Stream.runCollect)
+        }).pipe(Effect.provide(AI.layer.pipe(Layer.fresh)), Effect.provideService(HttpClient.HttpClient, wire))
+      expect((yield* send()).find((event) => event.type === "finish")?.reason).toBe("stop")
       expect(sent[0].url).toBe("https://models.example/v1/chat/completions")
       expect(sent[0].headers.get("authorization")).toBe("Bearer model-key")
+      const second = yield* resolver.resolveModel(listed[1])
+      yield* send(second)
+      yield* send(yield* resolver.resolveModel(listed[2]))
+      for (const [index, name] of ["models", "second", "third"].entries()) {
+        expect(sent[index].url).toBe("https://" + name + ".example/v1/chat/completions")
+        expect(sent[index].headers.get("authorization")).toBe("Bearer " + (index === 0 ? "model" : name) + "-key")
+        expect(yield* Effect.promise(() => sent[index].json())).toMatchObject({ model: "dsv4-flash" })
+      }
       yield* auth.login({ username: "renewed", password: "password" })
-      expect((yield* send).find((event) => event.type === "finish")?.reason).toBe("stop")
-      expect(sent[1].url).toBe("https://renewed.example/v1/chat/completions")
-      expect(sent[1].headers.get("authorization")).toBe("Bearer new-key")
+      expect((yield* send()).find((event) => event.type === "finish")?.reason).toBe("stop")
+      expect(sent[3].url).toBe("https://renewed.example/v1/chat/completions")
+      expect(sent[3].headers.get("authorization")).toBe("Bearer new-key")
+      expect(Exit.isFailure(yield* send(second).pipe(Effect.exit))).toBe(true)
+      expect(sent).toHaveLength(4)
+      expect((yield* models.get(listed[0].providerID, Model.ID.make("dsv4-flash")))?.id).toBe(listed[0].id)
+      expect((yield* runner.select(legacy, () => models.available())).info.id).toBe(listed[0].id)
+      const revoked = { ...session, model: Model.Ref.make({ providerID: listed[1].providerID, id: listed[1].id }) }
+      expect(Exit.isFailure(yield* runner.select(revoked, () => models.available()).pipe(Effect.exit))).toBe(true)
       const redirected = new Request("https://other.example/v1/chat/completions")
       expect(
         Exit.isFailure(

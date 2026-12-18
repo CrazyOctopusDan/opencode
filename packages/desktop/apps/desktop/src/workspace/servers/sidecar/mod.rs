@@ -3,11 +3,8 @@
 //! background-service-machine.ts, sidecar-probe.ts).
 //!
 //! Driven by the explicit opencode_servers::sidecar state machine:
-//! - On launch, probes service.json for an already-running compatible service; if found, adopts
-//!   it immediately and verifies/upgrades it in the background.
-//! - If none is running (or the registered service is dead/incompatible), spawns
-//!   opencode serve --service detached via service::ensure and waits for it to register and
-//!   answer /api/info.
+//! - On launch adopt a compatible service and verify it in the background. Otherwise
+//!   service::ensure starts a detached server and waits for its registration and /api/info.
 //! - Every window shares the single in-flight connect/reconnect attempt and moves automatically
 //!   whenever Effect::Publish reports a new origin or password.
 
@@ -20,6 +17,8 @@ mod pty_handoff;
 mod service;
 mod shell_env;
 mod staging;
+#[cfg(windows)]
+pub(crate) mod migration;
 #[cfg(windows)]
 pub(crate) mod trampoline;
 mod version_notice;

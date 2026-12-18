@@ -87,6 +87,9 @@ impl Pickers {
             })
             .collect();
         models.sort_by(|a, b| {
+            if a.provider() == "travelSky" && b.provider() == "travelSky" {
+                return std::cmp::Ordering::Equal;
+            }
             host::cmp_provider_rank(a, b).then_with(|| super::order::newest_first(a, b))
         });
         let mut groups: Vec<(String, Vec<&Model>)> = Vec::new();

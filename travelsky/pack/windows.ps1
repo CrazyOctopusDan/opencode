@@ -23,12 +23,13 @@ Copy-Item "$work/build/$stem-setup.exe" $out
 # The installer must never contain the portable marker.
 Expand-Archive -LiteralPath "$work/build/$stem.zip" -DestinationPath "$work/win-unpacked"
 New-Item -ItemType Directory -Path "$work/win-unpacked/data" | Out-Null
+Set-Content -LiteralPath "$work/win-unpacked/opencode-portable" -Value '1' -Encoding ascii
 Copy-Item "$root/travelsky/pack/windows.txt" "$work/win-unpacked/data/README.txt"
 Compress-Archive -LiteralPath "$work/win-unpacked" -DestinationPath "$out/$stem-unpacked.zip" -Force
 Expand-Archive -LiteralPath "$out/$stem-unpacked.zip" -DestinationPath "$work/解压 verification"
 $app = "$work/解压 verification/win-unpacked"
 python travelsky/pack/verify.py $Target "$work/cli" --desktop $app
-if ($Arch -eq 'x64') { python travelsky/pack/smoke.py $app }
+if ($Arch -eq 'x64') { python travelsky/pack/smoke.py $app "$work/cli" }
 foreach ($name in "$stem-unpacked.zip", "$stem-setup.exe") {
     $hash = (Get-FileHash -LiteralPath "$out/$name").Hash.ToLowerInvariant()
     Set-Content -LiteralPath "$out/$name.sha256" -Encoding ascii -Value "$hash  $name"

@@ -2,7 +2,7 @@ export * as SessionRunnerModel from "./model.js"
 
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import type { LanguageModel } from "@opencode/ai/effect"
-import { Model } from "@opencode/schema/model"
+import { Model } from "../../model.js"
 import { Context, Effect, Layer, Schema } from "effect"
 import type { SessionRequestKind } from "@opencode/plugin/effect/session"
 import { Agent } from "../../agent.js"
@@ -97,10 +97,7 @@ const layer = Layer.effect(
       session: SessionSchema.Info,
       available: () => Effect.Effect<ReadonlyArray<Model.Info>>,
     ) {
-      const find = (ref: Model.Ref) =>
-        available().pipe(
-          Effect.map((models) => models.find((model) => model.providerID === ref.providerID && model.id === ref.id)),
-        )
+      const find = (ref: Model.Ref) => available().pipe(Effect.map((models) => Model.findAvailable(models, ref)))
       if (session.model) {
         const info = yield* find(session.model)
         if (info) return { info, variant: session.model.variant }
@@ -118,6 +115,9 @@ const layer = Layer.effect(
       const ran = yield* store.lastModel(session.id)
       const previous = ran && (yield* find(ran))
       if (previous) return { info: previous, variant: ran.variant }
+      // A missing company grant must not silently move the conversation to another endpoint.
+      if (ran?.providerID === "travelSky")
+        return yield* new ModelUnavailableError({ providerID: ran.providerID, modelID: ran.id })
       const info = yield* resolver.fallback()
       if (info) return { info, variant: undefined }
       return yield* new ModelNotSelectedError({ sessionID: session.id })
