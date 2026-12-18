@@ -22,10 +22,12 @@ import {
 const integrationPriority = new Map([
   ["opencode-go", 0],
   ["opencode", 1],
-  ["openai", 2],
-  ["github-copilot", 3],
+  ["google-ai-plan", 2],
+  ["openai", 3],
   ["anthropic", 4],
-  ["google", 5],
+  ["claude-agent", 5],
+  ["github-copilot", 6],
+  ["google", 7],
 ])
 
 export default Runtime.handler(
@@ -44,10 +46,12 @@ const login = Effect.fn("cli.auth.login.run")(function* (input: {
   method?: string
   answer?: ReadonlyArray<string>
 }) {
+  if (!input.target)
+    yield* requireInteractive(
+      "Pass an integration ID or name when running without an interactive terminal. TravelSky login requires an interactive terminal.",
+    )
   const client = yield* createClient()
   if (yield* ensureTravelSkyLogin(client, true)) return
-  if (!input.target)
-    yield* requireInteractive("Pass an integration ID or name when running without an interactive terminal")
   intro("Connect an integration")
   const integration = yield* findIntegration(client, input.target)
   const methods = connectMethods(integration)
@@ -80,9 +84,15 @@ const findIntegration = Effect.fn("cli.auth.login.integration")(function* (clien
   return yield* resolveIntegration(integrations, id)
 })
 
+// OpenCode Go connects through OpenCode, so it's only offered to people who already saved a Go key.
 export function loginChoices(integrations: IntegrationInfo[]): IntegrationChoice[] {
   return integrations
     .filter((integration) => connectMethods(integration).length > 0)
+    .filter(
+      (integration) =>
+        integration.id !== "opencode-go" ||
+        integration.connections.some((connection) => connection.type === "credential"),
+    )
     .toSorted(
       (a, b) =>
         Number(b.metadata?.source === "mcp") - Number(a.metadata?.source === "mcp") ||
@@ -194,6 +204,7 @@ export const oauthLogin = Effect.fn("cli.auth.login.oauth")(function* (
   )
   progress.stop("Authorization started")
   log.info(attempt.instructions)
+  if (attempt.notice) log.info(attempt.notice)
   log.info(attempt.url)
   if (process.stdin.isTTY && process.stdout.isTTY) yield* openUrl(attempt.url)
 

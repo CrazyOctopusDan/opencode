@@ -155,7 +155,7 @@ export function normalizePolicy(payload: unknown, baseURL: string): PolicyProvid
       const current = grouped.get(model.id)
       if (current) {
         if (!current.baseURL) current.baseURL = model.baseURL ?? baseURL
-        if (!current.apiKey) current.apiKey = model.apiKey
+        if (!current.apiKey && current.baseURL === (model.baseURL ?? baseURL)) current.apiKey = model.apiKey
         continue
       }
       grouped.set(model.id, {
@@ -171,7 +171,6 @@ export function normalizePolicy(payload: unknown, baseURL: string): PolicyProvid
           name: "travelSky",
           baseURL: urls.size === 1 ? [...urls][0] : fallbackBaseURL,
           models,
-          ...(models.find((item) => item.apiKey)?.apiKey ? { apiKey: models.find((item) => item.apiKey)?.apiKey } : {}),
         },
       ]
     }

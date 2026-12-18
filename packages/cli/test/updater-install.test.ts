@@ -9,13 +9,18 @@ import { ChildProcessSpawner } from "effect/process"
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { Updater } from "../src/services/updater"
+import { withEnv } from "../../core/test/fixture/env"
 import { testEffect } from "../../core/test/lib/effect"
 
 const it = testEffect(NodeServices.layer)
 
 declare const OPENCODE_CLI_NAME: string | undefined
 
-function fixture(
+function fixture(...args: Parameters<typeof installFixture>) {
+  return withEnv({ OPENCODE_TEMPO_ENV: "off", OPENCODE_TEMPO_BASE_URL: undefined }, () => installFixture(...args))
+}
+
+function installFixture(
   respond: (command: {
     readonly command: string
     readonly args: ReadonlyArray<string>
@@ -151,6 +156,20 @@ function fixture(
     return { updater, commands, paths, requests, global, fs, executable, bash, prefix, prefixArgs }
   })
 }
+
+it.live("TravelSky builds do not check or install public releases", () =>
+  Effect.gen(function* () {
+    const test = yield* withEnv({ OPENCODE_TEMPO_ENV: "prod" }, () => installFixture())
+    expect(yield* test.updater.run()).toBeUndefined()
+    expect(yield* test.updater.check()).toMatchObject({ type: "unavailable" })
+    expect((yield* Effect.flip(test.updater.apply("2.0.0"))).message).toContain("TravelSky")
+    expect((yield* Effect.flip(test.updater.latest())).message).toContain("TravelSky")
+    expect((yield* Effect.flip(test.updater.managed())).message).toContain("TravelSky")
+    expect((yield* Effect.flip(test.updater.upgrade("npm", "2.0.0"))).message).toContain("TravelSky")
+    expect(test.requests).toEqual([])
+    expect(test.commands).toEqual([])
+  }),
+)
 
 const windows = process.platform === "win32" ? it.live : it.live.skip
 const unix = process.platform === "win32" ? it.live.skip : it.live

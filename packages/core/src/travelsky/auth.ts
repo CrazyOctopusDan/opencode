@@ -18,7 +18,16 @@ export interface Snapshot {
   readonly models: Models
 }
 
+export function route(snapshot: Snapshot, ref: { providerID: string; id: string }) {
+  if (!snapshot.status.authenticated || ref.providerID !== "travelSky") return
+  const provider = snapshot.models.find((provider) => provider.models.some((model) => model.id === ref.id))
+  const model = provider?.models.find((model) => model.id === ref.id)
+  if (!provider || !model) return
+  return { baseURL: model.baseURL ?? provider.baseURL, apiKey: model.apiKey ?? provider.apiKey }
+}
+
 export interface Interface {
+  readonly enabled: boolean
   readonly snapshot: (force?: boolean) => Effect.Effect<Snapshot>
   readonly login: (input: TravelSky.Login) => Effect.Effect<TravelSky.Status, TempoApi.Error>
   readonly logout: () => Effect.Effect<void>
@@ -85,6 +94,7 @@ export const layer = (config: TravelSky.Options = { ...TempoApi.settings(), enab
         }
       })
       return Service.of({
+        enabled: config.enabled,
         snapshot: (force) => lock.withPermit(snapshot(force)),
         login: (input) =>
           lock.withPermit(

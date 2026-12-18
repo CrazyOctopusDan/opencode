@@ -19,59 +19,70 @@ defaults:
 
 jobs:
   version:
+    if: github.repository == 'CrazyOctopusDan/opencode' && github.ref == 'refs/heads/dev-sapphire'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - id: version
         run: |
           VERSION=$(node -p "require('./package.json').version")
           test "$VERSION" = "$(node -p "require('./packages/cli/package.json').version")"
+          test "$VERSION" = "$(node -p "require('./packages/core/package.json').version")"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
 
   build-cli:
     needs: version
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 180
     env:
       OPENCODE_VERSION: ${{ needs.version.outputs.version }}
+      OPENCODE_RUNE_VERSION: ${{ needs.version.outputs.version }}
+      OPENCODE_RUNE_BUILD_CHANNEL: stable
       OPENCODE_CHANNEL: latest
-      BUN_COMPILE_RELEASE: bun-v1.4.4
-      OPENCODE_MODELS_SNAPSHOT: ${{ github.workspace }}/.cache/models-catalog/api.json
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup-bun
+        with:
+          install-flags: "--os=* --cpu=* --libc=*"
       - name: Verify metric payload release version
         run: bun test test/travelsky/metric.test.ts
         working-directory: packages/core
-      - name: Fetch models catalog
-        run: bun packages/core/script/update-models-snapshot.ts .cache/models-catalog/api.json
-      - name: Build CLI with upstream cross-platform builder
-        run: bun run build
-        working-directory: packages/cli
+      - name: Prepare Rune Web toolchain
+        working-directory: packages/desktop
+        run: |
+          rustup toolchain install
+          rustup target add wasm32-unknown-unknown
+          version=$(awk '/^name = "wasm-bindgen"$/{getline; print $3}' Cargo.lock | tr -d '"')
+          test -n "$version"
+          cargo install wasm-bindgen-cli --version "$version" --locked
+      - name: Build the matching Web client
+        shell: pwsh
+        working-directory: packages/desktop
+        run: ./scripts/web.ps1 -NoServe
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install binary inspection tools
+        run: python3 -m pip install pefile==2024.8.26 pyelftools==0.32
+      - name: Build and archive standalone CLIs
+        run: bash travelsky/pack/cli.sh linux
         env:
           GH_TOKEN: ${{ github.token }}
-      - name: Package complete standalone CLI directories
-        run: |
-          mkdir -p dist/archives
-          for target in linux-arm64 linux-x64 linux-x64-baseline linux-arm64-musl linux-x64-musl linux-x64-baseline-musl; do
-            test -s "packages/cli/dist/cli-$target/bin/opencode"
-            chmod +x "packages/cli/dist/cli-$target/bin/opencode"
-            tar -czf "dist/archives/opencode-$target.tar.gz" -C "packages/cli/dist/cli-$target/bin" .
-          done
       - uses: actions/upload-artifact@v4
         with:
           name: opencode-cli-linux
-          path: dist/archives/opencode-linux*.tar.gz
+          path: dist/archives/*
           if-no-files-found: error
-      - name: Upload CLI inputs for Desktop
-        uses: actions/upload-artifact@v4
-        with:
-          name: sapphire-cli-bundle-linux
-          path: packages/cli/dist/cli-linux*
-          if-no-files-found: error
+          compression-level: 0
 
   build-desktop:
     needs: [version, build-cli]
@@ -79,53 +90,52 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: linux-x64
+          - arch: x64
             host: ubuntu-24.04
-            arch: x64
-            install: ""
-          - target: linux-arm64
+            cli: x64-baseline
+          - arch: arm64
             host: ubuntu-24.04-arm
-            arch: arm64
-            install: ""
+            cli: arm64
     runs-on: ${{ matrix.host }}
-    timeout-minutes: 90
+    timeout-minutes: 180
     env:
       OPENCODE_VERSION: ${{ needs.version.outputs.version }}
+      OPENCODE_RUNE_VERSION: ${{ needs.version.outputs.version }}
+      OPENCODE_RUNE_BUILD_CHANNEL: stable
       OPENCODE_CHANNEL: latest
-      OPENCODE_TARGET: ${{ matrix.target }}
-      CSC_IDENTITY_AUTO_DISCOVERY: "false"
+      CARGO_INCREMENTAL: "0"
+      ARCH: ${{ matrix.arch }}
+      TARGET: linux-${{ matrix.cli }}
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/setup-bun
         with:
-          install-flags: ${{ matrix.install }}
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: sapphire-cli-bundle-linux
-          path: packages/cli/dist
-      - name: Install packaging dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends rpm
-      - name: Restore bundled CLI executable permissions
-        run: chmod +x packages/cli/dist/cli-linux-*/bin/opencode
-      - name: Build Desktop with bundled Sapphire CLI
-        run: bun run build
+          name: opencode-cli-linux
+          path: dist/archives
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Prepare toolchain and stamp release version
         working-directory: packages/desktop
-        env:
-          NODE_OPTIONS: --max-old-space-size=4096
-      - name: Pack Desktop
-        run: bun run pack
-        working-directory: packages/desktop
-
-      - name: Verify installers
         run: |
-          for extension in AppImage deb rpm; do
-            test -s "dist/desktop/opencode-desktop-linux-${{ matrix.arch }}.$extension"
-          done
+          rustup toolchain install
+          apps/desktop/scripts/set-crate-version.sh "$PWD" "$OPENCODE_RUNE_VERSION"
+          cargo metadata --locked --format-version 1 > /dev/null
+
+      - name: Install native build and verification tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang cmake pkg-config nasm binutils zstd jq rpm squashfs-tools xvfb xauth libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libdbus-1-dev libudev-dev libssl-dev
+          python -m pip install pyelftools==0.32
+          cd packages/desktop
+          bash scripts/setup-linux-zig-cc.sh --glibc 2.31 --mode desktop
+      - name: Build and verify portable Linux packages
+        run: bash travelsky/pack/linux.sh "$ARCH" "$TARGET"
       - uses: actions/upload-artifact@v4
         with:
-          name: opencode-desktop-${{ matrix.target }}
-          path: |
-            dist/desktop/*.AppImage
-            dist/desktop/*.deb
-            dist/desktop/*.rpm
+          name: opencode-desktop-linux-${{ matrix.arch }}
+          path: dist/desktop/*
           if-no-files-found: error
+          compression-level: 0

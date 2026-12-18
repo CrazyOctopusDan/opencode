@@ -23,13 +23,7 @@ export const TravelSkyPlugin = define({
       if (!loaded.current.status.authenticated) return
       const models = new Map(
         loaded.current.models.flatMap((provider) =>
-          provider.models.map(
-            (model) =>
-              [
-                model.id,
-                { ...model, baseURL: model.baseURL ?? provider.baseURL, apiKey: model.apiKey ?? provider.apiKey },
-              ] as const,
-          ),
+          provider.models.map((model) => [model.id, { ...model, baseURL: model.baseURL ?? provider.baseURL }] as const),
         ),
       )
       if (models.size === 0) return
@@ -46,8 +40,8 @@ export const TravelSkyPlugin = define({
           draft.family = Model.Family.make(TravelSkyPrompt.family(model) ?? model.id.toLowerCase())
           draft.capabilities = { tools: true, input: ["text", "image", "pdf"], output: ["text"] }
           draft.limit = { context: model.contextLength ?? 32_000, output: model.maxTokens ?? 8_192 }
-          // Model routes may use different hosts and credentials within one company provider.
-          draft.settings = { baseURL: model.baseURL, apiKey: model.apiKey ?? "" }
+          // Model settings are returned by model.list. Apply secrets only at the HTTP boundary.
+          draft.settings = { baseURL: model.baseURL }
         })
       }
     })
@@ -75,36 +69,30 @@ export const TravelSkyPlugin = define({
       loaded.current = next
       yield* ctx.provider.reload()
     })
-    // A previously resolved model must not outlive company access. This hook runs before every provider turn,
-    // including auxiliary requests; hook failures abort the request rather than silently using the cached route.
+    const authorized = Effect.fn("TravelSkyPlugin.authorized")(function* (ref: Model.Ref) {
+      yield* refresh()
+      if (!loaded.current.status.authenticated)
+        return yield* Effect.die(new Error("TravelSky login required. Sign in again to continue."))
+      const route = TravelSkyAuth.route(loaded.current, ref)
+      if (!route) return yield* Effect.die(new Error("This model is not available in your TravelSky account."))
+      return route
+    })
+    // A running Session can keep a route resolved before the latest sign-in.
     yield* ctx.session.hook("model.request", (event) =>
       Effect.gen(function* () {
-        yield* refresh()
-        if (!loaded.current.status.authenticated)
-          return yield* Effect.die(new Error("TravelSky login required. Sign in again to continue."))
-        if (
-          event.model.providerID !== "travelSky" ||
-          !loaded.current.models.some((provider) => provider.models.some((model) => model.id === event.model.id))
-        )
-          return yield* Effect.die(new Error("This model is not available in your TravelSky account."))
-        const provider = loaded.current.models.find((provider) =>
-          provider.models.some((model) => model.id === event.model.id),
-        )
-        const model = provider?.models.find((model) => model.id === event.model.id)
-        event.baseURL = model?.baseURL ?? provider?.baseURL
+        const route = yield* authorized(event.model)
+        event.baseURL = route.baseURL
       }),
     )
-    // A running Session may still hold a model resolved before the catalog refreshed. Replace its wire credential
-    // after the native route's auth step, which otherwise reapplies the old API key over model.request headers.
     yield* ctx.session.hook("http.request", (event) =>
-      Effect.sync(() => {
-        const provider = loaded.current.models.find((provider) =>
-          provider.models.some((model) => model.id === event.model.id),
-        )
-        const model = provider?.models.find((model) => model.id === event.model.id)
-        const key = model?.apiKey ?? provider?.apiKey
+      Effect.gen(function* () {
+        const route = yield* authorized(event.model)
+        const url = new URL(event.request.url)
+        const base = new URL(route.baseURL)
+        if (url.origin !== base.origin || !url.pathname.startsWith(base.pathname.replace(/\/+$/, "") + "/"))
+          return yield* Effect.die(new Error("Unexpected TravelSky model endpoint."))
         event.request.headers.delete("authorization")
-        if (key) event.request.headers.set("authorization", `Bearer ${key}`)
+        if (route.apiKey) event.request.headers.set("authorization", `Bearer ${route.apiKey}`)
       }),
     )
     yield* ctx.event

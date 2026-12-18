@@ -1,0 +1,17 @@
+OpenCode Sapphire Windows 免安装版
+
+将整个 win-unpacked 目录解压到可写且空间充足的短路径，例如 D:\OpenCode。
+运行 opencode-desktop.exe。请保留同目录 DLL、i18n、opencode-cli.exe、版本文件和 data。
+首次使用需重新登录。系统凭据与当前用户和机器相关。不要从压缩包预览中直接运行。
+
+data\desktop 保存 Rune 设置、日志、缓存和暂存的 CLI，data\share、config、cache、state
+供本地服务使用，data\tmp 用于临时文件。目录不可写或空间不足时请检查该盘。
+系统和外部工具仍可能写入用户目录。本程序不会自动迁移或删除旧 C 盘数据。
+
+升级前退出桌面程序（包括托盘），在此目录的 PowerShell 中运行
+$env:XDG_STATE_HOME = Join-Path $PWD "data\state"
+& ".\opencode-cli.exe" service stop
+
+确认服务停止成功后，将新版完整解压到新目录，并保留原 data 目录。
+旧 Electron 版使用 resources\opencode-cli.exe 停止服务，界面设置不保证跨框架兼容。
+同版本换包也应先停止旧服务。新版按二进制指纹区分 CLI 副本，不需要清空 data。

@@ -1,6 +1,6 @@
 import { expect } from "bun:test"
 import { OpenCode } from "@opencode/client"
-import { Context, Effect, Layer } from "effect"
+import { Context, Effect, Layer, Schedule } from "effect"
 import { HttpEffect, HttpRouter, HttpServer } from "effect/http"
 import { tmpdirScoped } from "../../core/test/fixture/tmpdir"
 import { it } from "../../core/test/lib/effect"
@@ -15,7 +15,6 @@ it.live("company login uses the generated client while retaining native server a
       createRoutes({
         password: "local-password",
         database: { path: ":memory:" },
-        models: { fetch: false },
         fs: { filewatcher: false },
         config: { directory: tmp.path, project: false },
         travelsky: settings({ OPENCODE_TEMPO_BASE_URL: "https://tempo.example" }),
@@ -32,6 +31,11 @@ it.live("company login uses the generated client while retaining native server a
                   { model: "Qwen3", provider: "company", apiBase: "https://models.example/v1", apiKey: "model-key" },
                 ],
               })
+            if (request.url === "https://models.example/v1/chat/completions")
+              return new Response(
+                'data: {"choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+                { headers: { "content-type": "text/event-stream" } },
+              )
             throw new Error(`Unexpected outgoing request: ${request.url}`)
           },
           { preconnect: fetch.preconnect },
@@ -60,8 +64,39 @@ it.live("company login uses the generated client while retaining native server a
       expect(outbound).not.toContain("plain-password")
       expect(await client.experimental.travelsky.status()).toMatchObject({ authenticated: true })
       expect(requests.at(-1)?.headers.get("cookie")).toBe("crowd.token_key=company-token")
+    })
+    const location = { directory: tmp.path }
+    const catalog = yield* Effect.promise(() => client.model.list({ location })).pipe(
+      Effect.repeat({
+        until: (result) => result.data.length > 0,
+        schedule: Schedule.spaced("25 millis").pipe(Schedule.upTo({ duration: "3 seconds" })),
+      }),
+    )
+    expect(catalog.data.map((model) => [model.providerID, model.id])).toEqual([["travelSky", "Qwen3"]])
+    expect(JSON.stringify(catalog)).not.toContain("model-key")
+    expect(requests.every((request) => new URL(request.url).origin === "https://tempo.example")).toBe(true)
+    yield* Effect.promise(async () => {
+      const output = await client.experimental.generate.text({
+        model: { providerID: "travelSky", id: "Qwen3" },
+        prompt: "Hello",
+      })
+      expect(output.text).toBe("Hello")
+      const completion = requests.find((request) => request.url === "https://models.example/v1/chat/completions")
+      expect(completion?.headers.get("authorization")).toBe("Bearer model-key")
+      expect(completion?.headers.has("cookie")).toBe(false)
+      expect(await client.credential.list()).toEqual([])
+      await expect(
+        client.credential.create({ integrationID: "travelsky-login", value: { type: "key", key: "imported-token" } }),
+      ).rejects.toMatchObject({ _tag: "InvalidRequestError", field: "integrationID" })
+      expect(await client.experimental.travelsky.status()).toMatchObject({ authenticated: true, username: "user" })
+      const other = await client.credential.create({
+        integrationID: "other",
+        value: { type: "key", key: "other-key" },
+      })
+      expect(await client.credential.list()).toEqual([other])
       expect(await client.experimental.travelsky.logout()).toMatchObject({ authenticated: false })
       expect(await client.experimental.travelsky.status()).toMatchObject({ authenticated: false })
+      expect(await client.credential.list()).toEqual([other])
     })
   }),
 )

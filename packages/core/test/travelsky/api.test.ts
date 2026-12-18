@@ -79,6 +79,21 @@ describe("Tempo v2 transport", () => {
     expect(client.requests[0].url).toBe("https://tempo.example/ai/data/api/llm/list")
   })
 
+  test("flat model rows never supply another endpoint's key", () => {
+    const [provider] = TempoModels.normalizePolicy(
+      {
+        data: [
+          { model: "a", apiBase: "https://one.example/v1", apiKey: "one-key" },
+          { model: "b", apiBase: "https://two.example/v1" },
+          { model: "b", apiBase: "https://one.example/v1", apiKey: "another-key" },
+        ],
+      },
+      "https://tempo.example",
+    )
+    expect(provider.apiKey).toBeUndefined()
+    expect(provider.models[1].apiKey).toBeUndefined()
+  })
+
   test("retains nested provider inventories and model overrides", () => {
     const models = TempoModels.normalizePolicy(
       {

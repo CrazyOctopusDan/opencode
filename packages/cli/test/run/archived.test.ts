@@ -17,6 +17,8 @@ test("run --archived archives the new session before subscribing to its prompt",
       const url = new URL(request.url)
       const text = await request.text()
       requests.push({ method: request.method, path: url.pathname, body: text ? JSON.parse(text) : undefined })
+      if (url.pathname === "/api/experimental/travelsky/status")
+        return Response.json({ data: { enabled: false, authenticated: false } })
       if (url.pathname === "/api/info")
         return Response.json({ version: "test", pid: 0, urls: [], paths: { tmp: directory.path } })
       if (request.method === "GET" && url.pathname === "/api/location") return Response.json(location)
@@ -40,8 +42,9 @@ test("run --archived archives the new session before subscribing to its prompt",
   const child = Bun.spawn(
     [
       process.execPath,
+      `--config=${path.join(import.meta.dir, "../../bunfig.toml")}`,
       "run",
-      "src/index.ts",
+      path.join(import.meta.dir, "../../src/index.ts"),
       "run",
       "--server",
       server.url.toString(),
@@ -51,8 +54,8 @@ test("run --archived archives the new session before subscribing to its prompt",
       "review this diff",
     ],
     {
-      cwd: path.join(import.meta.dir, "../.."),
-      env: isolatedEnv(directory.path, { PWD: directory.path }),
+      cwd: directory.path,
+      env: isolatedEnv(directory.path),
       signal: AbortSignal.timeout(25_000),
       stdin: "ignore",
       stdout: "pipe",

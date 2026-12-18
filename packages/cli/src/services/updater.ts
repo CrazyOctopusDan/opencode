@@ -704,6 +704,22 @@ const make = Effect.gen(function* () {
     Effect.catch((error) => Effect.logWarning("update check failed", { error }).pipe(Effect.as(undefined))),
   )
 
+  // An upstream release would replace this binary with one that lacks company sign-in.
+  const { settings } = yield* Effect.promise(() => import("@opencode/server/travelsky"))
+  if (settings(process.env).enabled) {
+    const message = "Use a TravelSky distribution to update this installation."
+    const blocked = () => Effect.fail(new Error(message))
+    return Service.of({
+      run: () => Effect.succeed(undefined),
+      check: () => Effect.succeed({ type: "unavailable", message } as const),
+      apply: blocked,
+      managed: blocked,
+      latest: blocked,
+      upgrade: blocked,
+      method,
+      removal,
+    })
+  }
   return Service.of({ run, check, apply, method, managed, latest, upgrade, removal })
 })
 

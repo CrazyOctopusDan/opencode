@@ -1,3 +1,4 @@
+/// <reference path="./sm-crypto.d.ts" />
 export * as TempoApi from "./api.js"
 
 import { Effect, Schema } from "effect"

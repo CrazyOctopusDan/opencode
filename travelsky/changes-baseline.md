@@ -2,14 +2,14 @@
 
 本文件是后续上游同步的当前行为基线，替代 v1 的逐文件保护清单。采用最新 OpenCode 架构，在原生扩展点移植企业功能；允许重构或替换实现，不要求旧目录、Provider 层级或 runner 保持不变。新增产品行为仍以用户需求为准。
 
-本次核对：2026-11-12；合入本地 `dev` 基点 `101776024c`（2.2.7）。这些是历史定位，不是下次合并的固定版本。迁移过程及当时验证结果见 [migration-v2.md](migration-v2.md)，合并流程见 [merge-sapphire](../.agents/skills/merge-sapphire/SKILL.md)。
+本次核对日期为 2026-12-18。源为 `dev` 的 `dbcbf8dc36`，包版本为 2.6.3。原 `dev-sapphire` 为 `3fecbc24dc`，上次合并 `f7cda191d5` 的第二父提交是 `101776024c`。发布标签对应 `af61279cc0`，与同步后的 dev 不同。后续同步须重新取证。参见 [迁移记录](migration-v2.md) 和 [合并技能](../.agents/skills/merge-sapphire/SKILL.md)。
 
 ## 架构与认证边界
 
-- 企业协议/状态接入当前 Schema → Core / Protocol → Server → Client / App / CLI 分层，依赖方向遵循根 `AGENTS.md`。Core 不直接读取进程环境；CLI 宿主解析配置，经 Server options 注入。独立嵌入 Core 时未配置的企业模式保持关闭。
+- 企业协议/状态接入当前 Schema → Core / Protocol → Server → Client / CLI / Rune 分层，依赖方向遵循根 `AGENTS.md`。Core 不直接读取进程环境；CLI 宿主解析配置，经 Server options 注入。独立嵌入 Core 时未配置的企业模式保持关闭。
 - OpenCode 本地服务认证与 Tempo 公司认证相互独立。保留上游本地服务认证、Desktop 自动连接与恢复，不把公司 token 替换成本地服务密码。
 - 企业凭据 integration ID 为 `travelsky-login`，模型 provider ID 为 `travelSky`。模型执行使用模型自己的 API key，不使用公司登录 token。
-- 对外企业 API 位于 `/api/experimental/travelsky/status|login|logout`，客户端为 `client.experimental.travelsky.*`。公共 API 变更后从 `packages/client` 执行 `bun run generate`，不手改生成文件。
+- 对外企业 API 位于 `/api/experimental/travelsky/status|login|logout`，客户端为 `client.experimental.travelsky.*`。公共 API 变更后先在 `packages/protocol` 执行 `bun run generate` 和 `bun run check:generated`，再从 `packages/client` 执行 `bun run generate`，核对 TS、Rust 和插件生成结果。
 
 ## 行为与当前代码入口
 
@@ -20,9 +20,10 @@
 | 模型授权 | 企业模式只暴露授权的 TravelSky provider/models。使用公司 `model` 字段作为真实模型标识，不能误用数据库 `id`；保留每个模型的 URL/key/context/output 限制。重新登录或刷新后，列表和实际执行都使用新配置，包括已经解析的模型路由。 | `packages/core/src/travelsky/models.ts`、`packages/core/src/plugin/provider/travelsky.ts` |
 | 模型提示词 | DeepSeek/dsv4、Qwen/QwQ/Tongyi、GLM、MiniMax 的补充行为接入原生提示词，保留当前平台的 system/tool 合同。 | `packages/core/src/travelsky/prompt.ts`、`packages/core/src/travelsky/prompts/` |
 | CLI | default/run/mini 执行前检查企业登录；复用有效凭据，交互登录支持重试/退出，非交互缺凭据给出可执行的提示。`auth login/logout` 使用企业 API；保留原生服务连接凭据。 | `packages/cli/src/travelsky.ts`、`packages/cli/src/commands/handlers/` |
-| App 登录门禁 | 在当前服务的整个 Shell 外控制企业登录；未登录仅显示登录表单，不显示顶部搜索、会话标签、新建会话等操作。登录后恢复，退出/失效后隐藏；嵌套路由复用同一门禁。状态检查时保留已有会话，连接恢复后重查，密码拒绝后由用户主动重试。 | `packages/app/src/runtime/travelsky/gate.tsx`、`packages/app/src/runtime/travelsky/machine.ts`、`packages/app/src/runtime/server/current.tsx`、`packages/app/src/shell/routes/routes.tsx` |
-| 登录界面范围 | 用户名、密码输入框与提交按钮等宽。不在公司登录流程加入扫码、二维码配对、配对链接或摄像头步骤。启动连接页仅保留浏览器需要的地址/服务密码回退；Desktop 自动连接内置服务。上游显式添加/编辑服务器对话框的配对能力不在本次移除范围内。 | `packages/app/src/runtime/travelsky/gate.tsx`、`packages/app/src/servers/connect/screen.tsx`、`packages/app/src/servers/connect/controller.ts` |
-| Desktop 记住登录 | 密码仅通过原生 RPC 交给主进程，使用 safeStorage 加密后写 SQLite，按服务区分。加密不可用、Linux `basic_text` 或损坏密文时返回登录，不降级明文；网页端不提供密码持久化。恢复请求共享，恢复失败可重新手动登录。 | `packages/desktop/src/main/ipc-handlers/travelsky.ts`、`packages/desktop/src/shared/ipc-rpc/travelsky.ts`、`packages/desktop/src/renderer/platform/index.ts` |
+| Rune 登录门禁 | 当前服务通过本地认证后检查公司状态。未登录隐藏主界面和快捷操作，失效、重连及切换服务时重新检查。未授权的远程服务和 Web 端不接收公司密码。 | `packages/desktop/apps/desktop/src/workspace/servers/travelsky.rs`、`shell/view/mod.rs`、`shell/input/keys.rs` |
+| 登录界面与记住登录 | 账号、密码和提交按钮等宽。公司登录不引入扫码或配对。仅原生客户端向受保护的本地服务提交密码。选择记住后交由 Rune 系统凭据库按服务保存。不可用时提示，不写明文。退出时清除保存项。 | 同上，及 `packages/desktop/features/switcher/src/project/servers.rs` |
+| 凭据隔离 | 通过通用凭据接口不可导出或注入公司令牌。模型列表不返回密钥，执行时按当前账号重取授权路由，含无会话生成。 | `packages/server/src/handlers/credential.ts`、`packages/core/src/model-resolver.ts` |
+| 会话目录 | 主仓内显式子目录用于新会话，linked worktree 切回本地使用主仓，项目仍按仓库归组。核对选中模式、实际创建路径及失败时保留草稿。 | `packages/desktop/apps/desktop/src/workspace/lifecycle/start_location.rs`、`packages/desktop/crates/opencode-kit/src/project.rs` |
 | 企业 API | Schema 定义登录/状态数据，Protocol 定义实验端点，Server 调用 Core 并保留本地认证。 | `packages/schema/src/travelsky.ts`、`packages/protocol/src/groups/travelsky.ts`、`packages/server/src/handlers/persistent-pty.ts`、`packages/server/src/routes.ts` |
 
 ## 完成上报
@@ -32,43 +33,46 @@
 - 文件统计采用最终差异，撤销的改动不重复累计。覆盖 Git 与非 Git 目录，工具元数据作为适用回退；临时快照不在用户目录创建 `.git` 或改写用户索引。行数为非负整数。
 - `record/saveGeneration` 返回 qaid 且存在文件变化时，再调用 `record/addAdoption`。同主机、同 Cookie；网络超时或上报失败不阻塞正常会话完成。不把客户端去重描述为后端恰好一次交付保证。
 - CLI/Desktop 分别使用 `opencode-cli` / `opencode-desktop`；共享服务时保留 prompt 的 Desktop 来源。`ideVersion`、`adoptedContent` 保持空字符串。
-- 实际 payload 的 `toolVersion` 必须等于合入上游的发布短版本，与合并后根/Core/CLI 版本一致，最多 15 字符、不带开发后缀。当前为 2.2.7；以后随上游更新，不能固化。对应回归在 `packages/core/test/travelsky/metric.test.ts`。
+- 实际 payload 的 `toolVersion` 必须等于合入上游的发布短版本，与合并后根/Core/CLI 版本一致，最多 15 字符、不带开发后缀。当前为 2.6.3；以后随上游更新，不能固化。对应回归在 `packages/core/test/travelsky/metric.test.ts`。
 
 ## Windows / Linux 交付
 
-以本次源提交的 `.github/workflows/release.yml`、`.github/actions/setup-bun/action.yml`、`packages/cli/script/build.ts`、`packages/desktop/script/build.ts` / `pack.ts` 为参照，同步以下两条 fork workflow：
+上游已改用 Rust/Rune。保留上游 release 的仓库、触发者、分支、签名及发布目的地限制。两条 fork 工作流只在指定 fork 的 `dev-sapphire` 推送或手动触发，源码权限为只读，只上传构建产物。推送会触发构建，须单独获得授权。公司构建阻止 CLI 和桌面切换到公开更新源，并禁用从公网自动下载浏览器及 Office 引擎。其他显式联网操作仍需按场景检查。
 
-| Workflow | 独立可下载的交付物 |
-| --- | --- |
-| `.github/workflows/build-desktop-windows.yml` | Desktop x64/arm64 NSIS 安装程序及含 `win-unpacked/` 的解压版 ZIP；CLI arm64/x64/x64-baseline ZIP |
-| `.github/workflows/build-desktop-linux.yml` | Desktop x64/arm64 AppImage、deb、rpm；CLI arm64/x64/x64-baseline 及对应 musl tar.gz |
+| 目标 | 交付入口 | 验收重点 |
+| --- | --- | --- |
+| Windows CLI | `travelsky/pack/cli.sh windows` 后运行 `redist.ps1`，x64、x64-baseline、arm64 ZIP | 同目录的 `opencode.exe` 与微软签名的 `vcruntime140.dll`。检查 PE 普通和延迟导入，尤其是内嵌 FFF、Iroh。 |
+| Windows 桌面 | `windows.ps1` 包装 `apps/installer/scripts/package.ps1`，x64/arm64 解压 ZIP 及 setup | 运行 `win-unpacked/opencode-desktop.exe`。核对同次构建的 DLL、i18n、sidecar、版本文件、运行库、便携标记。setup 不加标记。 |
+| Linux CLI | `travelsky/pack/cli.sh linux`，x64、x64-baseline、arm64 及对应 musl tar.gz | 核对架构、解释器、可执行权限、原生模块及各自运行库下限。 |
+| Linux 桌面 | `linux.sh` 调用 `apps/desktop/scripts/package-linux.sh`，x64/arm64 AppImage、tar.zst、deb、rpm | 解压后从任意工作目录运行 `bin/opencode`，同树包含 `share/opencode/opencode-cli` 和版本文件。独立验证 AppImage 无 FUSE 入口。 |
 
-- CLI/Desktop 使用同一发布版本，Desktop 构建依赖匹配的 CLI 产物。复用上游 builder，CLI 归档包含完整 `bin` 内容，Linux 保留可执行权限；缺失任一要求产物必须失败。
-- 保留 `dev-sapphire` push / 手动触发、不签名、不发布 release。Windows 当前先生成 app，再包装 NSIS；解压版与 NSIS 使用同一 app，不另行编译。上游改变后需语义适配。
-- Windows 使用可选择目录的安装向导，默认按 app ID 隔离渠道，保留旧 `@opencodedesktop` 共享目录迁移。目录向导重入时保留迁移状态；进程检测排除同一路径的安装器实例和当前渠道卸载程序，仍关闭安装目录中的应用进程。
-- NSIS 安装版选择 D 盘只改变程序位置，用户数据仍遵循原来的用户目录。Windows 解压版从 2026-11-13 起自带 `data/README.txt`，在 Electron ready 之前检测 exe 旁的 `data/` 并启用同盘便携模式：Desktop 设置/CLI 副本在 `data/desktop`，Chromium 缓存在 `data/session`，OpenCode 的 XDG 数据/配置/缓存/服务注册在 `data/share|config|cache|state`，临时文件在 `data/tmp`。
-- 便携目录不可写或空间不足时直接报错，不回退 C 盘。旧 C 盘数据不自动迁移/删除；新便携目录需要重新登录，Windows 加密凭据仍受用户/机器约束。用户项目和外部工具的存储遵循其自身配置，不承诺系统零 C 盘写入。
-- 便携版停用 NSIS 更新入口，升级保留 `data/` 并换用新 ZIP。打包时先生成 NSIS，再为 ZIP 添加 `data/`，避免安装版意外启用便携模式。入口为 `packages/desktop/src/main/lifecycle/portable.ts`、`configure.ts`、`environment.ts`，更新入口为 `packages/gui-plugins/src/updater/main.ts`。
-- Git 工作区命令使用进程级 `-c core.longpaths=true`，支持便携数据目录下的 Windows 长路径，不改写用户 Git 配置。Windows x64 打包前运行 `packages/core/test/git.test.ts` 的工作区回归。
-- 同版本 2.2.7 换包仍会复用已暂存的 CLI 与兼容后台服务；升级须先退出 Desktop、成功执行 `service stop`，再仅清理 `data/desktop/cli` 可重建副本，保留其他数据。具体命令见便携包 `data/README.txt`。
-- 新会话“本地”保留主仓库内选中的子目录；从已有 linked worktree 切回“本地”仍返回主仓库。显式添加目录会选中本地模式，路径显示、会话创建与 MCP 使用相同目录；项目身份仍按仓库归组，这不是文件访问沙箱。工作区创建失败发生在会话/提示提交前，保留草稿与隔离选择，不自动改为原仓库执行。
-- Bun/Node 要求从源提交和构建配置读取，不在 skill 内永久固定版本。`bun.lock` 以上游图为起点，保留企业 manifest 需要的依赖，目前是 Core 的 `sm-crypto` 及其传递依赖。
+- 从本次源码读取 Bun、Node 和 Rust 工具链。以 dev 的锁为起点用 Bun 重算，保留 Core 的 `sm-crypto`、`jsbn`，做冻结安装。Cargo 命令仅在 `packages/desktop` 运行。打包副本用 `apps/desktop/scripts/set-crate-version.sh` 注入发布版本，不提交临时 Cargo 版本变更。
+- 完整 CLI 先构建同版 Rune Web，本地 `--skip-web-ui` 产物须标明不含 Web。每个目标独立输出，核对实际嵌入的 OpenTUI、PTY、FFF、Iroh、watcher 和 ripgrep。打包用 `OPENCODE_RUNE_CLI_BIN` 显式注入，比较独立包、随包 CLI、启动后暂存副本的 SHA-256。缺少 sidecar 时不回退到 PATH 或另一个发行版。
+- Windows 仅在 exe 同级有 `data/` 时启用便携模式。Rune 目录在 `data/desktop`，XDG 数据、配置、缓存及注册分别位于 `data/share|config|cache|state`，临时目录在 `data/tmp`。目录不可写时明确报错，禁止回退 C 盘。保留 Windows Git 长路径和 CLI 指纹隔离。系统凭据、外部工具与用户项目遵循各自存储策略。升级前按 [便携说明](pack/windows.txt) 退出并停止旧服务，保留 data。
+- Linux 桌面构建的 glibc 上限为 2.31。2.6.3 的 x64 GNU CLI 内嵌 Iroh 需要 2.34，FFF 需要 2.30，PTY 需要 2.29。Iroh 在远程机器功能中按需加载。不得据主程序的 ELF 版本断定所有功能兼容 2.31。需在最低目标发行版验证基本功能、可选模块失败时的行为及较新系统上的远程功能。
 
 ## 验证入口与完成标准
 
-根目录执行 `bun run check`；包内迭代使用 `bun typecheck`。以下命令分别在指定包目录执行，不能从仓库根目录运行测试。改测试前读取对应 `.opencode/skills` 指引。
+根目录执行 `bun run check`。按根规则先读对应测试技能，再从包目录运行测试。桌面遵循其自身 AGENTS.md。
 
 | 工作目录 | 聚焦命令 |
 | --- | --- |
-| `packages/core` | `bun run script/test.ts test/travelsky test/session-runner.test.ts test/session-model-request-hooks.test.ts test/session-runner-message.test.ts` |
-| `packages/cli` | `bun test test/travelsky.test.ts` |
+| `packages/core` | `bun run script/test.ts test/travelsky test/session-runner.test.ts test/session-model-request-hooks.test.ts test/session-runner-message.test.ts test/git.test.ts test/model-resolver.test.ts` |
+| `packages/cli` | `bun test test/travelsky.test.ts test/auth.test.ts test/mini.test.ts test/run/archived.test.ts test/run/process.test.ts test/updater-install.test.ts` |
 | `packages/server` | `bun test test/travelsky.test.ts` |
-| `packages/app` | `bun test --conditions=solid --preload ../ui/test/solid-jsx.ts --preload ./happydom.ts src/runtime/travelsky/machine.test.ts src/servers/connect/machine.test.ts` |
-| `packages/desktop` | `bun test src/main/ipc-handlers/travelsky.test.ts`，并对变更涉及的原生连接、构建或安装路径运行对应测试 |
+| `packages/protocol` | `bun test test/experimental-identifiers.test.ts` |
+| `packages/desktop` | `cargo metadata --locked --format-version 1`、`cargo check --locked -p opencode-desktop`，再使用实际操作系统的打包入口。 |
 
-合并仍需验证关联的上游路径；上述入口不是所有变更通用的测试全集。UI 验收覆盖首次未登录、登录成功、退出/过期、连接恢复、输入与按钮宽度以及顶部栏显隐。涉及登录页面时不能仅凭状态机测试宣称界面通过。
+公司工具 QoderCLI 本次复核使用脱敏场景，未读仓库。采纳的建议包括检查本地认证和公司授权分离、随包原生模块及运行库、sidecar 和缓存版本、免安装相对路径、最低系统基线和发布边界。通用 WebView 假设不适用于当前 Rune 桌面。评审意见不作为实机通过证据。
 
-本地检查、模拟 Tempo 的浏览器测试、原生系统密钥环、真实公司接口、Windows/Linux CI 及下载产物启动验收分别记录。历史通过数量不作为后续通过证明；当前尚未完成的真实环境验收见迁移记录。仅改文档时检查路径、命令和链接，不必重跑整套产品测试。
+从最终归档新解压后执行 `travelsky/pack/verify.py`，构建机增加 `--embedded`。在独立配置下执行 `smoke.py` 检查进程、匿名拒绝、已认证的服务和公司状态、暂存副本。另在没有开发工具和预装 VC 运行库的 Windows 普通账号及目标 Linux 系统，验收启动、目录迁移、真实原生模块加载、登录、退出、失效、连接恢复、系统凭据库和窗口布局。分别记录合成服务、真实公司系统、归档检查及原生启动结果。
+
+## 2026-12-18 本地验证
+
+- 合并前双方各有 147 和 7966 个独有提交，处理 39 个冲突路径。沿用 Rune，移植企业行为并重新生成客户端。相对 dev 的锁文件只增加 `sm-crypto@0.4.0` 和 `jsbn@1.1.0`。Bun 1.4.4 离线冻结安装、协议生成一致性、客户端生成和根检查 35 项通过。聚焦测试 Core 453、Server 1、Protocol 1、CLI 85 项通过，CLI 跳过 5 项平台测试。
+- 在 macOS arm64 用真实 CLI、独立用户目录和合成服务跑通登录、默认模型执行、一次生成上报、注销及注销后拦截，核实 `toolVersion=2.6.3`、`ideVersion` 为空。另验证后台服务启停、本地匿名 401 和凭据访问 200。Rust 桌面通过 macOS 和 Windows MSVC 目标的编译检查。未登录真实企业系统。
+- 在 Mac 交叉构建 x64 桌面和 x64-baseline CLI。Windows 桌面使用 Rust gnullvm 和 Zig，Linux 使用 GNU 目标，桌面均为 `release-quick`。本地 CLI 未内嵌 Web UI。四个归档回解后核对版本文件、可执行格式、运行库、锁定原生模块和 sidecar 哈希。移除 VC 运行库、错用架构或 libc、遗漏或混入旧 OpenTUI 的反例均被拒绝。
+- Windows 验证了主 DLL 版本和入口、便携标记及运行库，Linux 验证了相对路径、可执行位及各模块符号版本。尚无 Windows 或 Linux 实机启动结果。原生工具链流水线、安装包、其他架构、系统凭据库、同盘迁移及真实业务验收仍待验证。未推送、触发 Actions 或发版。
 
 ## 2026-11-12 合并验证
 

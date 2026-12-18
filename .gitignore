@@ -36,5 +36,10 @@ logs/
 tsconfig.tsbuildinfo
 /artifacts/
 
+# Existing local outputs from the pre-Rune desktop.
+/packages/app/e2e/playwright-report/
+/packages/app/e2e/test-results/
+/packages/desktop/out/
+
 # Legal drafts pending review are kept outside the repository; never copy them in.
 legal-drafts-private/
