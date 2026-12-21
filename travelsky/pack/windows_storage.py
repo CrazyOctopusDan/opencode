@@ -23,7 +23,16 @@ user.EnumWindows.argtypes = [callback, wintypes.LPARAM]
 user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
 user.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 user.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-user.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user.GetDlgItem.argtypes = [wintypes.HWND, ctypes.c_int]
+user.GetDlgItem.restype = wintypes.HWND
+user.IsWindow.argtypes = [wintypes.HWND]
+user.SendMessageTimeoutW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+                                    wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t)]
+user.SendMessageTimeoutW.restype = wintypes.LPARAM
+
+IDOK = 1
+WM_COMMAND = 0x0111
+SMTO_BLOCK_ABORT_IF_HUNG = 0x0003
 
 
 @contextmanager
@@ -73,8 +82,23 @@ def startup_error(exe, cwd, env, case):
 
     try:
         dialog = wait_dialog(child, case, 40)
-        require(user.PostMessageW(dialog, 0x0111, 1, 0), f"{case}: could not dismiss dialog")  # WM_COMMAND, IDOK
-        require(child.wait(timeout=10) == 1, f"{case}: expected a Desktop storage error and exit 1")
+        button = user.GetDlgItem(dialog, IDOK)
+        name = ctypes.create_unicode_buffer(32)
+        require(button and user.GetClassNameW(button, name, len(name)) and name.value == "Button",
+                f"{case}: storage dialog has no OK button")
+
+        # Deliver BN_CLICKED with the real control HWND instead of posting a menu-style
+        # command with a null LPARAM. This does not depend on which window has focus.
+        ctypes.set_last_error(0)
+        delivered = user.SendMessageTimeoutW(dialog, WM_COMMAND, IDOK, button, SMTO_BLOCK_ABORT_IF_HUNG,
+                                             3000, ctypes.byref(ctypes.c_size_t()))
+        win_error = ctypes.get_last_error()
+        try:
+            exit_code = child.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            stage = "storage dialog remained open" if user.IsWindow(dialog) else "dialog closed but Desktop is still running"
+            raise SystemExit(f"{case}: {stage} (OK delivered={bool(delivered)}, Win32 error={win_error})") from None
+        require(exit_code == 1, f"{case}: expected a Desktop storage error and exit 1, got {exit_code}")
     finally:
         if child.poll() is None:
             child.kill()
