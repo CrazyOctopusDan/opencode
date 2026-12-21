@@ -137,8 +137,10 @@ jobs:
           python -m pip install pyelftools==0.32
           cd packages/desktop
           bash scripts/setup-linux-zig-cc.sh --glibc 2.31 --mode desktop
-      - name: Verify Linux archives, executable paths, ABI and local service from a fresh extraction
-        run: bash travelsky/pack/linux.sh "$ARCH" "$TARGET"
+      - name: Build Linux desktop packages
+        run: bash travelsky/pack/linux.sh "$ARCH" "$TARGET" "$RUNNER_TEMP/sapphire-pack" build
+      - name: Verify the freshly extracted archive, ABI and local service
+        run: bash travelsky/pack/linux.sh "$ARCH" "$TARGET" "$RUNNER_TEMP/sapphire-pack" verify
       - uses: actions/upload-artifact@v4
         with:
           name: opencode-desktop-linux-${{ matrix.arch }}

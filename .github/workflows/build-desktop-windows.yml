@@ -111,6 +111,7 @@ jobs:
         run: |
           python -m pip install pefile==2024.8.26
           if ($LASTEXITCODE) { throw 'Cannot install PE inspection tool' }
+          if ($LASTEXITCODE) { throw 'Cannot install PE inspection tool' }
           ./travelsky/pack/redist.ps1
       - uses: actions/upload-artifact@v4
         with:
@@ -168,12 +169,15 @@ jobs:
         if: matrix.arch == 'x64'
         working-directory: packages/core
         run: bun run script/test.ts test/git.test.ts --test-name-pattern="Git worktrees"
-      - name: Build installer and verify portable ZIP, storage isolation and restart
+      - name: Build Windows installer and portable ZIP
+        shell: pwsh
+        run: ./travelsky/pack/windows.ps1 -Arch $env:ARCH -Target $env:TARGET -Work "$env:RUNNER_TEMP/sapphire-pack" -Phase Build
+      - name: Verify the freshly extracted ZIP, storage isolation and restart
         shell: pwsh
         run: |
           python -m pip install pefile==2024.8.26
           if ($LASTEXITCODE) { throw 'Cannot install PE inspection tool' }
-          ./travelsky/pack/windows.ps1 -Arch $env:ARCH -Target $env:TARGET
+          ./travelsky/pack/windows.ps1 -Arch $env:ARCH -Target $env:TARGET -Work "$env:RUNNER_TEMP/sapphire-pack" -Phase Verify
       - uses: actions/upload-artifact@v4
         with:
           name: opencode-desktop-windows-${{ matrix.arch }}-unpacked
