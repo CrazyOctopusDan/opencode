@@ -101,8 +101,8 @@ fn redeem_at_once(link: &Link) -> Redeemed {
     if i != 0 && first_answered == Some(true) {
         let first_url = &link.urls[0];
         let first_ok = opencode_kit::async_task::block_on_fast(
-            crate::servers::check_secret(first_url, None, Some(&token), Duration::from_secs(5))
-        ) == crate::servers::Health::Healthy;
+            super::check_secret(first_url, None, Some(&token), Duration::from_secs(5))
+        ) == super::Health::Healthy;
         if first_ok {
             return Redeemed::Paired(Pairing { url: first_url.clone(), password: token });
         }
@@ -160,7 +160,7 @@ async fn connect(url: &str, code: &str) -> Result<SecretString, bool> {
     if !is_json_content_type(content_type) {
         return Err(false);
     }
-    let mut body = resp.body_mut().with_config().limit(MAX_REDEEM_BYTES).read_to_string().map_err(|_| false)?;
+    let mut body = net_trust::read_body_string_limited(resp.body_mut(), MAX_REDEEM_BYTES).map_err(|_| false)?;
     let parsed = serde_json::from_str::<TokenResponse>(&body)
         .ok()
         .and_then(|r| r.token)

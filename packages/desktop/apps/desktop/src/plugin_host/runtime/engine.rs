@@ -133,6 +133,10 @@ pub(crate) struct EngineSplit {
 
 impl Default for EngineSplit {
     fn default() -> Self {
+        #[cfg(all(target_arch = "wasm32", not(rune_wasm_split)))]
+        opencode_plugin_runtime::icons::register_theme_icon_lookup(
+            opencode_plugin_runtime::icons::lookup_all_theme_icons,
+        );
         Self {
             slot: slot(load_psychoscript_engine),
             phase: EnginePhase::Idle,
@@ -196,7 +200,7 @@ pub(crate) struct PsychoscriptEngine {
         fn(&dyn LiveVm, &JsFn, &str, Option<server_sources::Settle>, &mut Tx),
     pub(crate) render_opt_lazy:
         fn(&App, &Pal, usize, &str, &JsFn, u64, &mut dyn FnMut() -> Data) -> Option<El>,
-    pub(crate) window_overlay_slots: fn(&App, &Pal) -> Vec<El>,
+    pub(crate) window_overlay_slots: fn(&App, &Pal, [f32; 2]) -> Vec<El>,
     pub(crate) popover_view: fn(&App, &Pal) -> Vec<El>,
     pub(crate) dialog_view_in: fn(&App, &Pal, &Cx<App>, opencode_plugin_spec::DialogLayer) -> Vec<El>,
     pub(crate) tooltip_overlay: fn(&App, &Pal) -> Vec<El>,
@@ -204,6 +208,10 @@ pub(crate) struct PsychoscriptEngine {
     pub(crate) tooltip_poll: fn(&mut App, &mut Tx) -> bool,
     pub(crate) dnd_overlay: fn(&App, &Pal) -> Vec<El>,
     pub(crate) dnd_on_key: fn(&mut App, &KeyEvent, &mut Tx) -> bool,
+    pub(crate) dnd_clear_plugin: fn(&mut App, &str),
+    pub(crate) split_pane_dep_version: fn(&App, &str) -> u64,
+    pub(crate) split_pane_clear_plugin: fn(&mut App, &str),
+    pub(crate) trim_code_node_cache: fn(bool) -> bool,
     pub(crate) prompt_view: fn(&App, &Pal, &Cx<App>) -> Vec<El>,
     pub(crate) prompt_key: fn(&mut App, &KeyEvent, &mut Tx) -> bool,
     pub(crate) prompt_dismiss: fn(&mut App, &mut Tx),
@@ -231,6 +239,10 @@ pub(crate) struct PsychoscriptEngine {
 
 #[rune::split("psychoscript")]
 pub(crate) async fn load_psychoscript_engine() -> PsychoscriptEngine {
+    #[cfg(all(target_arch = "wasm32", rune_wasm_split))]
+    opencode_plugin_runtime::icons::register_theme_icon_lookup(
+        opencode_plugin_runtime::icons::lookup_all_theme_icons,
+    );
     PsychoscriptEngine {
         start_loaded: start::start_loaded_impl,
         start_app_half: start::start_app_half_impl,
@@ -274,6 +286,10 @@ pub(crate) async fn load_psychoscript_engine() -> PsychoscriptEngine {
         tooltip_poll: ui::tooltip::poll_impl,
         dnd_overlay: ui::dnd::overlay_impl,
         dnd_on_key: ui::dnd::on_key_impl,
+        dnd_clear_plugin: ui::dnd::clear_plugin,
+        split_pane_dep_version: ui::split_pane::dep_version_impl,
+        split_pane_clear_plugin: ui::split_pane::clear_plugin,
+        trim_code_node_cache: ui::code_node::trim_cache,
         prompt_view: ui::prompt_dialog::view_impl,
         prompt_key: ui::prompt_dialog::key_impl,
         prompt_dismiss: ui::prompt_dialog::dismiss_impl,
@@ -433,12 +449,14 @@ pub(crate) fn request_load(app: &mut App, mut tx: Option<&mut Tx>) {
     }
     let changed = {
         let st = app.kernel.slots.get_or_default_mut_untracked(&PSYCHOSCRIPT_ENGINE);
+        let prev_phase = st.phase;
         st.phase = EnginePhase::Requested;
-        match tx.as_deref_mut() {
+        let started = match tx.as_deref_mut() {
             Some(tx) if st.slot.is_idle() => st.slot.load(tx),
             Some(tx) if st.slot.is_failed() => st.slot.retry(tx),
             _ => false,
-        }
+        };
+        started || st.phase != prev_phase
     };
     if changed {
         app.kernel.slots.touch(&PSYCHOSCRIPT_ENGINE);
@@ -449,7 +467,7 @@ pub(crate) fn request_load(app: &mut App, mut tx: Option<&mut Tx>) {
     #[cfg(all(target_arch = "wasm32", rune_wasm_split))]
     if ready(app).is_some() || app.kernel.slots.try_untracked(&PSYCHOSCRIPT_ENGINE).is_some_and(|st| st.slot.is_failed() && st.phase == EnginePhase::Requested && tx.is_some()) {
         drain_with_opt_tx(app, tx);
-    } else {
+    } else if changed {
         wake_app(app);
     }
 }

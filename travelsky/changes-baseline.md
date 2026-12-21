@@ -4,6 +4,12 @@
 
 本次核对日期为 2026-12-18。源为 `dev` 的 `dbcbf8dc36`，包版本为 2.6.3。原 `dev-sapphire` 为 `3fecbc24dc`，上次合并 `f7cda191d5` 的第二父提交是 `101776024c`。发布标签对应 `af61279cc0`，与同步后的 dev 不同。后续同步须重新取证。参见 [迁移记录](migration-v2.md) 和 [合并技能](../.agents/skills/merge-sapphire/SKILL.md)。
 
+## 2026-12-21 上游 2.6.6 合并
+
+- 将官方 `dev` 的 `209043794a` 按正常语义合并接入；以原 Sapphire `a761e3cf78` 加工作流拆分提交为目标，`dbcbf8dc36` 为共同基线。保留上游 Web 延迟加载与原生 HTTP 同步路径，迁移原启动密码表单和仅限原生 Desktop 会话发送的上报归因标记。
+- 锁文件保留企业依赖，Bun 1.4.4 冻结安装通过。根/Core/CLI 版本和上报 `toolVersion` 均为 2.6.6。
+- Windows 和 Linux 在各自 Actions runner 内独立执行 Desktop 构建、从最终包解压验收和上传。验收失败不上传；Windows 保留免安装 ZIP / 安装器 / CLI，Linux 保留原归档和 CLI。不在 Mac 打包，不接入上游签名、发版或更新渠道。原生 Actions 产物和内网白屏仍待验证。
+
 ## 架构与认证边界
 
 - 企业协议/状态接入当前 Schema → Core / Protocol → Server → Client / CLI / Rune 分层，依赖方向遵循根 `AGENTS.md`。Core 不直接读取进程环境；CLI 宿主解析配置，经 Server options 注入。独立嵌入 Core 时未配置的企业模式保持关闭。
