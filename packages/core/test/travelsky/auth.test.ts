@@ -1,5 +1,5 @@
 import { describe, expect } from "bun:test"
-import { Effect, Layer } from "effect"
+import { Deferred, Effect, Fiber, Layer } from "effect"
 import { HttpClient, HttpClientResponse } from "effect/http"
 import { TestClock } from "effect/testing"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -9,7 +9,7 @@ import { TravelSkyAuth } from "../../src/travelsky/auth"
 import { TempoApi } from "../../src/travelsky/api"
 import { it } from "../lib/effect"
 
-function fixture() {
+function fixture(onModels = Effect.void) {
   const state = {
     token: "first-token",
     models: {
@@ -20,7 +20,8 @@ function fixture() {
   }
   const http = HttpClient.make((request) => {
     state.requests.push(request.url)
-    return Effect.succeed(
+    return Effect.as(
+      request.url.endsWith("llm/list") ? onModels : Effect.void,
       HttpClientResponse.fromWeb(
         request,
         Response.json(
@@ -66,6 +67,26 @@ describe("TravelSky durable authentication", () => {
       expect(input.state.requests.filter((url) => url.endsWith("llm/list"))).toHaveLength(1)
       yield* TestClock.adjust("2 seconds")
       expect(yield* auth.snapshot()).toMatchObject({ status: { authenticated: false }, models: [] })
+    }).pipe(Effect.provide(input.layer))
+  })
+
+  it.effect("shares an overlapping model refresh but revalidates each later status request", () => {
+    const entered = Deferred.makeUnsafe<void>()
+    const release = Deferred.makeUnsafe<void>()
+    const input = fixture(Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))))
+    return Effect.gen(function* () {
+      const auth = yield* TravelSkyAuth.Service
+      yield* auth.login({ username: "user", password: "password" })
+      const status = auth.snapshot(true)
+      const plugin = yield* auth.snapshot().pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Deferred.await(entered)
+      const desktop = yield* status.pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Deferred.succeed(release, undefined)
+      expect(yield* Fiber.join(desktop)).toEqual(yield* Fiber.join(plugin))
+      expect(input.state.requests.filter((url) => url.endsWith("llm/list"))).toHaveLength(1)
+      input.state.models = { success: false, code: "401", message: "token校验失败，失败原因：过期" }
+      expect((yield* status).status.authenticated).toBe(false)
+      expect(input.state.requests.filter((url) => url.endsWith("llm/list"))).toHaveLength(2)
     }).pipe(Effect.provide(input.layer))
   })
 

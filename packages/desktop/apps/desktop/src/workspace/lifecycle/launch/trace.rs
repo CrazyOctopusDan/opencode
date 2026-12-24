@@ -209,12 +209,15 @@ mod native {
     /// landing from a server that answered them; when no server could be reached or read, its place
     /// in the list prints `server.failed` instead (`launch::first_reads`), and `content.live` never
     /// follows while the window shows the server as away.
-    const MILESTONES: [&str; 11] = [
+    const MILESTONES: [&str; 14] = [
         "main.entered",
         "window.created",
         "frame.first.presented",
         "text.complete",
         "input.ready",
+        "travelsky.form.visible",
+        "travelsky.retry.visible",
+        "travelsky.signed-in",
         "content.rows",
         "sessions.rows",
         "server.answered",
@@ -291,6 +294,25 @@ mod native {
             return;
         }
         let s = &rt.state;
+        // A healthy sidecar can still leave the window on Retry. Observe one drawn frame
+        // at a time, using Rune Drive's visibility rules and only fixed control keys.
+        static FORM_SHOWN: AtomicBool = AtomicBool::new(false);
+        if echoes() && crate::servers::travelsky::signed_in(s) {
+            mark("travelsky.signed-in");
+        } else if echoes() && !FORM_SHOWN.load(Ordering::Relaxed) && !crate::servers::travelsky::allowed(s) {
+            let elements = rt.elements();
+            let visible = |key: &str| elements.iter().any(|e| {
+                e.key.as_deref() == Some(key) && !e.inert && !e.exiting
+                    && e.visible[2] > 0.5 && e.visible[3] > 0.5 && e.opacity * e.layer_opacity > 0.01
+            });
+            if visible("travelsky-retry") {
+                mark("travelsky.retry.visible");
+            }
+            if visible("travelsky-username") && visible("travelsky-password") && visible("travelsky-login") {
+                mark("travelsky.form.visible");
+                FORM_SHOWN.store(true, Ordering::Relaxed);
+            }
+        }
         super::super::shifts::drawn(rt, BOOT.get().map_or(0, |b| Instant::now().checked_duration_since(b.at).unwrap_or_default().as_millis()));
         let _ = FIRST_IO.get_or_init(|| (io_counters(), crate::flag("--launch-trace-threads").then(threads).unwrap_or_default()));
         let rows = s.painted_session().map_or(0, |(_, rows)| rows);

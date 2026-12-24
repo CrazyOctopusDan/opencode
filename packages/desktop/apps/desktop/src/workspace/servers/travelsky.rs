@@ -5,10 +5,11 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use opencode_kit::client::Server;
+use opencode_kit::wire_error::WireKind;
 use rune::{El, SecretInput, TextEdit, Tx, col, text};
 use rune_kit::{ButtonVariant, TextInput};
 use rune_sha::Sha256;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::runtime;
 use crate::App;
@@ -48,9 +49,10 @@ enum State {
     Checking,
     Ready,
     Refreshing,
-    Form(Option<&'static str>),
+    Form(Option<String>),
     Submitting,
-    Offline,
+    Offline(String),
+    Restoring,
     Remote,
     Disabled,
 }
@@ -65,7 +67,7 @@ enum Event {
 impl Gate {
     fn step(&mut self, event: Event) -> bool {
         self.state = match (&self.state, event) {
-            (State::Initial | State::Offline | State::Remote, Event::Check) => State::Checking,
+            (State::Initial | State::Offline(_) | State::Restoring | State::Remote, Event::Check) => State::Checking,
             (State::Ready, Event::Check) => State::Refreshing,
             (State::Form(_), Event::Submit) | (State::Ready | State::Refreshing, Event::SignOut) => State::Submitting,
             (State::Checking | State::Refreshing | State::Submitting, Event::Complete(next)) => next,
@@ -100,6 +102,10 @@ pub(crate) fn poll(s: &mut App, tx: &mut Tx) -> bool {
     if gate.matches(server) || super::connect_screen::should_show(s) {
         return false;
     }
+    // Until the first reads land, the managed slot can still point at the default port.
+    if runtime::active(s).is_sidecar() && super::has_local_server_slot() && crate::launch::waiting(s) {
+        return false;
+    }
     let epoch = gate.epoch;
     let server = server.clone();
     *s.kernel.slots.get_mut(&GATE) = Gate {
@@ -121,6 +127,38 @@ fn submit(s: &mut App, tx: &mut Tx) {
 
 pub(crate) fn logout(s: &mut App, tx: &mut Tx) {
     run(s, Event::SignOut, tx);
+}
+
+fn retry(s: &mut App, tx: &mut Tx) {
+    if runtime::active(s).is_sidecar() && super::has_local_server_slot() {
+        Server::wake_reconnects();
+        super::health::nudge(s, &opencode_kit::servers::ServerKey::sidecar(), tx);
+        if crate::launch::offline(s) {
+            crate::launch::retry(s, tx);
+        }
+    }
+    run(s, Event::Check, tx);
+}
+
+fn flags(reply: &Value) -> Option<(bool, bool)> {
+    let data = &reply["data"];
+    Some((data["enabled"].as_bool()?, data["authenticated"].as_bool()?))
+}
+
+// Never display raw transport errors: they may contain URLs or server-supplied text.
+fn diagnostic(error: WireKind) -> String {
+    match error {
+        WireKind::Unreachable(_) => "UNREACHABLE".into(),
+        WireKind::TimedOut => "TIMEOUT".into(),
+        WireKind::Dropped(_) => "DISCONNECTED".into(),
+        WireKind::Tls(_) => "TLS".into(),
+        WireKind::Redirected { status, .. } => format!("REDIRECT-{status}"),
+        WireKind::NotOpenCode { status, .. } => format!("INVALID-JSON-{status}"),
+        WireKind::Status { status, .. } => format!("HTTP-{status}"),
+        WireKind::Shape(_) => "INVALID-STATUS".into(),
+        WireKind::TooLarge { .. } => "TOO-LARGE".into(),
+        WireKind::PartialOutput { .. } | WireKind::Other(_) => "TRANSPORT".into(),
+    }
 }
 
 fn run(s: &mut App, event: Event, tx: &mut Tx) {
@@ -153,19 +191,22 @@ fn run(s: &mut App, event: Event, tx: &mut Tx) {
         let digest = rune_sha::hex_lower(&Sha256::digest(identity.as_bytes()));
         let service = format!("opencode.travelsky.{digest}");
         let mut warning = false;
-        let next = if logout {
+        let next = if managed && !local {
+            State::Offline("LOCAL-AUTH-MISSING".into())
+        } else if logout {
             if local {
                 warning = store.delete(&service).is_err();
             }
             match server.write("POST", LOGOUT, None).await {
-                Ok(reply) if reply["data"]["authenticated"] == false => {
+                Ok(reply) if flags(&reply) == Some((true, false)) => {
                     if local {
                         State::Form(None)
                     } else {
                         State::Remote
                     }
                 }
-                _ => State::Offline,
+                Ok(_) => State::Offline("LOGOUT-INVALID-STATUS".into()),
+                Err(error) => State::Offline(format!("LOGOUT-{}", diagnostic(error.kind))),
             }
         } else if let Some((username, password)) = input {
             let result = login(&server, &username, &password.0).await;
@@ -179,16 +220,17 @@ fn run(s: &mut App, event: Event, tx: &mut Tx) {
             result
         } else {
             match server.get_within(STATUS, Duration::from_secs(15)).await {
-                Ok(reply) if reply["data"]["enabled"] == false => State::Disabled,
-                Ok(reply) if reply["data"]["enabled"] == true && reply["data"]["authenticated"] == true => State::Ready,
-                Ok(reply) if reply["data"]["enabled"] == true && reply["data"]["authenticated"] == false => {
+                Ok(reply) if flags(&reply) == Some((false, false)) => State::Disabled,
+                Ok(reply) if flags(&reply) == Some((true, true)) => State::Ready,
+                Ok(reply) if flags(&reply) == Some((true, false)) => {
                     if !local {
                         State::Remote
                     } else {
                         restore(&server, &store, &service).await
                     }
                 }
-                _ => State::Offline,
+                Ok(_) => State::Offline("STATUS-SHAPE".into()),
+                Err(error) => State::Offline(format!("STATUS-{}", diagnostic(error.kind))),
             }
         };
         deliver(Box::new(move |s: &mut App, tx: &mut Tx| {
@@ -200,15 +242,20 @@ fn run(s: &mut App, event: Event, tx: &mut Tx) {
             if !gate.step(Event::Complete(next)) {
                 return;
             }
+            if let State::Offline(code) = &gate.state
+                && crate::flag("--launch-marks")
+            {
+                eprintln!("OpenCode login check: {code}");
+            }
             tx.instant();
             let epoch = gate.epoch;
             let interval = match gate.state {
                 State::Ready => Some(60),
-                State::Offline | State::Remote => Some(4),
+                State::Offline(_) | State::Restoring | State::Remote => Some(4),
                 _ => None,
             };
             if warning && matches!(gate.state, State::Form(_)) {
-                gate.state = State::Form(Some("系统密钥环不可用，请检查保存的密码。"));
+                gate.state = State::Form(Some("系统密钥环不可用，请检查保存的密码。".into()));
             } else if warning {
                 crate::status_toast::fail(s, "系统密钥环不可用", "请检查系统密钥环中的登录信息。");
             }
@@ -238,18 +285,14 @@ async fn restore(server: &Server, store: &rune::credentials::Credentials, servic
         .unwrap_or_else(PoisonError::into_inner)
         .insert(service.to_owned())
     {
-        return State::Offline;
+        return State::Restoring;
     }
     let next = if let Some(saved) = store.read(service).ok().flatten()
         && let Ok(password) = std::str::from_utf8(saved.secret())
         && !saved.account().is_empty()
         && !password.is_empty()
     {
-        let result = login(server, saved.account(), password).await;
-        if !matches!(result, State::Ready) {
-            let _ = store.delete(service);
-        }
-        result
+        login(server, saved.account(), password).await
     } else {
         State::Form(None)
     };
@@ -260,8 +303,15 @@ async fn restore(server: &Server, store: &rune::credentials::Credentials, servic
 async fn login(server: &Server, username: &str, password: &str) -> State {
     let input = json!({ "username": username, "password": password });
     match server.write("POST", LOGIN, Some(input)).await {
-        Ok(reply) if reply["data"]["authenticated"] == true => State::Ready,
-        _ => State::Form(Some("登录失败，请检查账号、密码和网络后重试。")),
+        Ok(reply) if flags(&reply) == Some((true, true)) => State::Ready,
+        Err(error) if error.status() == Some(400) => {
+            State::Form(Some("公司登录未完成，请检查账号、密码和内网连接后重试。".into()))
+        }
+        Err(error) => State::Form(Some(format!(
+            "本机 OpenCode 服务请求失败（LOGIN-{}）。",
+            diagnostic(error.kind)
+        ))),
+        Ok(_) => State::Form(Some("本机 OpenCode 服务返回异常（LOGIN-INVALID-STATUS）。".into())),
     }
 }
 
@@ -278,7 +328,7 @@ pub(crate) fn view(s: &App, p: &Pal) -> El {
     } else {
         &State::Checking
     };
-    match *state {
+    match state {
         State::Form(error) => {
             let username = TextInput::new(&gate.username)
                 .large()
@@ -308,7 +358,7 @@ pub(crate) fn view(s: &App, p: &Pal) -> El {
             .min_h(44.0);
             panel = panel.child(username).child(password);
             if let Some(message) = error {
-                panel = panel.child(text(message).role("alert").color(p.danger).wrap());
+                panel = panel.child(text(message.clone()).role("alert").color(p.danger).wrap());
             }
             panel = panel
                 .child(
@@ -337,12 +387,22 @@ pub(crate) fn view(s: &App, p: &Pal) -> El {
                         .key("travelsky-login"),
                 );
         }
-        State::Offline => {
+        State::Offline(code) => {
+            let target = if gate.server.as_ref().is_some_and(Server::is_local) {
+                "本机"
+            } else {
+                "远程"
+            };
             panel = panel
-                .child(text("暂时无法连接登录服务，正在重试…").color(p.muted).wrap())
+                .child(
+                    text(format!("{target} OpenCode 服务检查失败，正在重试…"))
+                        .color(p.muted)
+                        .wrap(),
+                )
+                .child(text(format!("诊断码 {code}")).color(p.muted).wrap())
                 .child(
                     crate::widgets::button("重试", ButtonVariant::Neutral)
-                        .on_press(|s: &mut App, tx: &mut Tx| run(s, Event::Check, tx))
+                        .on_press(retry)
                         .build(k)
                         .key("travelsky-retry"),
                 );
@@ -350,6 +410,7 @@ pub(crate) fn view(s: &App, p: &Pal) -> El {
         State::Remote => {
             panel = panel.child(text("请在服务所在机器上通过 CLI 登录公司账号。").color(p.text).wrap());
         }
+        State::Restoring => panel = panel.child(text("正在恢复已保存的登录…").color(p.muted)),
         _ => panel = panel.child(text("正在检查登录状态…").color(p.muted)),
     }
     col()

@@ -44,7 +44,7 @@ class SmokeDiagnostics(unittest.TestCase):
         self.assertNotIn("/synthetic/profile", tail)
         self.assertIn("failed at <profile>/cache <url>", tail)
 
-    def test_markers_must_both_come_from_one_launch_log(self):
+    def test_login_controls_must_be_visible_in_the_same_launch(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             first = root / "launch-marks.log"
@@ -54,7 +54,20 @@ class SmokeDiagnostics(unittest.TestCase):
             second.write_text("launch-mark input.ready 456\n")
             self.assertFalse(smoke.desktop_input_ready(root))
             first.write_text("launch-mark frame.first.presented 123\nlaunch-mark input.ready 456\n")
+            self.assertFalse(smoke.desktop_input_ready(root))
+            second.write_text("launch-mark travelsky.form.visible 789\n")
+            self.assertFalse(smoke.desktop_input_ready(root))
+            with first.open("a") as log:
+                log.write("launch-mark travelsky.retry.visible 567\n")
+            self.assertFalse(smoke.desktop_input_ready(root))
+            with first.open("a") as log:
+                log.write("launch-mark travelsky.form.visible 789\n")
             self.assertTrue(smoke.desktop_input_ready(root))
+            self.assertFalse(smoke.desktop_input_ready(root, signed_in=True))
+            first.write_text("launch-mark frame.first.presented 1\nlaunch-mark input.ready 2\n"
+                             "launch-mark travelsky.signed-in 3\n")
+            self.assertFalse(smoke.desktop_input_ready(root))
+            self.assertTrue(smoke.desktop_input_ready(root, signed_in=True))
 
     @unittest.skipIf(sys.platform == "win32", "POSIX executable fixture")
     def test_linux_environment_isolated_runtime(self):

@@ -56,7 +56,10 @@ export const layer = (config: TravelSky.Options = { ...TempoApi.settings(), enab
         if (typeof metadata.expiresAt !== "number" || typeof metadata.username !== "string") return
         return { token: stored.value.key, username: metadata.username, expiresAt: metadata.expiresAt }
       })
-      const snapshot = Effect.fn("TravelSkyAuth.snapshot")(function* (force = false): Effect.fn.Return<Snapshot> {
+      const snapshot = Effect.fn("TravelSkyAuth.snapshot")(function* (
+        before: typeof state.current,
+        force = false,
+      ): Effect.fn.Return<Snapshot> {
         if (!config.enabled) return { status: { enabled: false, authenticated: false }, models: [] }
         const auth = yield* current()
         const now = yield* Clock.currentTimeMillis
@@ -65,7 +68,12 @@ export const layer = (config: TravelSky.Options = { ...TempoApi.settings(), enab
             status: { enabled: true, authenticated: false, username: auth?.username, expiresAt: auth?.expiresAt },
             models: [],
           }
-        if (force || state.current?.token !== auth.token || now - state.current.checked >= 60_000) {
+        // A refresh completed while waiting for the lock also satisfies an overlapping status check.
+        if (
+          (force && before === state.current) ||
+          state.current?.token !== auth.token ||
+          now - state.current.checked >= 60_000
+        ) {
           const result = yield* api.models(auth.token).pipe(Effect.result)
           if (result._tag === "Success") {
             state.current = { token: auth.token, checked: now, models: result.success, expired: false }
@@ -96,7 +104,7 @@ export const layer = (config: TravelSky.Options = { ...TempoApi.settings(), enab
       })
       return Service.of({
         enabled: config.enabled,
-        snapshot: (force) => lock.withPermit(snapshot(force)),
+        snapshot: (force) => Effect.suspend(() => lock.withPermit(snapshot(state.current, force))),
         login: (input) =>
           lock.withPermit(
             Effect.gen(function* () {

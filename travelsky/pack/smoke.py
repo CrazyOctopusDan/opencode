@@ -13,6 +13,7 @@ import tempfile
 import time
 import urllib.parse
 
+from enterprise import check_session, request, synthetic
 from verify import check_no_fallback, digest, require
 
 
@@ -32,7 +33,7 @@ def log_tail(stream, home):
     return clean.encode("utf-8")[-8192:].decode("utf-8", errors="ignore")
 
 
-def probe(file, version):
+def probe(file, version, *, signed_in=False):
     info = json.loads(file.read_text(encoding="utf-8"))
     url = urllib.parse.urlsplit(info["url"])
     require(url.hostname in ("127.0.0.1", "localhost", "::1"), "expected loopback")
@@ -51,11 +52,10 @@ def probe(file, version):
         response = conn.getresponse()
         require(response.status == 401, "service accepted an anonymous request")
         response.read()
-        conn.request("GET", status, headers={"Authorization": "Basic " + auth})
-        response = conn.getresponse()
-        require(response.status == 200, "enterprise status failed")
-        state = json.load(response)["data"]
-        require(state["enabled"] and not state["authenticated"], "expected signed-out enterprise state")
+        # On restart let Rune perform the slow refresh first, without warming its cache.
+        if not signed_in:
+            state = request(file, "status")
+            require(state["enabled"] is True and state["authenticated"] is False, "expected signed-out enterprise state")
         return True
     finally:
         conn.close()
@@ -107,20 +107,21 @@ def check_paths(cli, home, env, data):
     check_no_fallback(home)
 
 
-def desktop_input_ready(desktop):
-    required = {"frame.first.presented", "input.ready"}
+def desktop_marks(desktop):
     for log in desktop.rglob("launch-marks.log"):
         try:
-            seen = {parts[1] for line in log.read_text(encoding="utf-8").splitlines()
-                    if len(parts := line.split()) >= 2 and parts[0] == "launch-mark"}
+            yield {parts[1] for line in log.read_text(encoding="utf-8").splitlines()
+                   if len(parts := line.split()) >= 2 and parts[0] == "launch-mark"}
         except (OSError, UnicodeDecodeError):
             continue
-        if required <= seen:
-            return True
-    return False
 
 
-def smoke(app, home, env, data, version, *, check_ui=False):
+def desktop_input_ready(desktop, *, signed_in=False):
+    gate = "travelsky.signed-in" if signed_in else "travelsky.form.visible"
+    return any({"frame.first.presented", "input.ready", gate} <= seen for seen in desktop_marks(desktop))
+
+
+def smoke(app, home, env, data, version, *, check_ui=False, company=None, signed_in=False):
     win = sys.platform == "win32"
     exe = app / ("opencode-desktop.exe" if win else "bin/opencode")
     cli = app / ("opencode-cli.exe" if win else "share/opencode/opencode-cli")
@@ -147,19 +148,20 @@ def smoke(app, home, env, data, version, *, check_ui=False):
             require(child.poll() is None, f"Desktop exited with {child.returncode}")
             if not service_ready:
                 try:
-                    service_ready = probe(registration, version)
+                    service_ready = probe(registration, version, signed_in=signed_in)
                 except (OSError, json.JSONDecodeError, http.client.HTTPException):
                     pass
-            if service_ready and (not check_ui or desktop_input_ready(desktop)):
+            if service_ready and (not check_ui or desktop_input_ready(desktop, signed_in=signed_in)):
                 break
             time.sleep(0.5)
         else:
             if not service_ready:
                 raise SystemExit("Desktop did not register a healthy bundled service")
-            raise SystemExit("Desktop service is healthy but UI did not present an input-ready frame")
+            raise SystemExit("Desktop service is healthy but Rune did not reach the expected login state")
         if check_ui:
             print("Windows default UI" if win else "Linux X11 CPU renderer",
-                  "reported first-frame and input-ready markers (not a visual check)")
+                  "reported first frame, input ready and",
+                  "signed-in gate" if signed_in else "visible username, password and login controls")
         staged = list(desktop.rglob("cli/*/" + cli.name))
         require(len(staged) == 1 and digest(staged[0]) == digest(cli), "wrong staged CLI")
         if win:
@@ -176,12 +178,16 @@ def smoke(app, home, env, data, version, *, check_ui=False):
         require(output(cli, home, env, "service", "status") == info["url"], "CLI and Desktop found different services")
         require(child.poll() is None, "Desktop exited after startup")
         print("Desktop started with the matching CLI and authenticated local service")
+        if company is not None:
+            check_session(company, registration, signed_in=signed_in)
     except (SystemExit, Exception):
         print("Desktop startup diagnostics:", json.dumps({
             "pid": child.pid, "exit": child.poll(), "registration": registration.exists(),
             "staged_cli_count": len(list(desktop.rglob("cli/*/" + cli.name))),
             "display": bool(env.get("DISPLAY")), "wayland": bool(env.get("WAYLAND_DISPLAY")),
-            "input_ready": desktop_input_ready(desktop),
+            "ui": [sorted(seen & {"frame.first.presented", "input.ready", "server.answered", "server.failed",
+                                    "travelsky.form.visible", "travelsky.signed-in", "travelsky.retry.visible"})
+                   for seen in desktop_marks(desktop)],
             "runtime_dir": bool(env.get("XDG_RUNTIME_DIR")),
             "cpu_first": env.get("RUNE_CPU_FIRST"),
         }), file=sys.stderr)
@@ -230,7 +236,16 @@ def main(source, standalone=None):
         app = shutil.copytree(source, work / "解压 verification" / "win-unpacked")
         if standalone:
             check_paths(standalone / "opencode.exe", home, env, standalone / "data")
-        smoke(app, home, env, app / "data", version, check_ui=True)
+        with synthetic() as company:
+            # An inherited proxy must not intercept Desktop's private service or the loopback fixture.
+            isolated = {**env, "OPENCODE_TEMPO_ENV": "test", "OPENCODE_TEMPO_BASE_URL": company.url,
+                        "HTTP_PROXY": "http://127.0.0.1:1", "HTTPS_PROXY": "http://127.0.0.1:1", "NO_PROXY": ""}
+            smoke(app, home, isolated, app / "data", version, check_ui=True, company=company)
+            for log in (app / "data/desktop").rglob("launch-marks.log"):
+                log.rename(log.with_suffix(".first"))
+            company.mode = "slow"
+            company.calls = 0
+            smoke(app, home, isolated, app / "data", version, check_ui=True, company=company, signed_in=True)
         target = simulate_location(app, home, env)
         if standalone:
             shared = {**env, "OPENCODE_PORTABLE_HOME": str(app / "data")}
