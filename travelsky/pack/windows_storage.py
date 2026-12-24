@@ -10,7 +10,7 @@ import subprocess
 import time
 import uuid
 
-from verify import digest, require
+from verify import check_no_fallback, digest, require
 
 kernel = ctypes.WinDLL("kernel32", use_last_error=True)
 user = ctypes.WinDLL("user32", use_last_error=True)
@@ -20,19 +20,30 @@ kernel.CreateFileW.restype = wintypes.HANDLE
 kernel.CloseHandle.argtypes = [wintypes.HANDLE]
 callback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 user.EnumWindows.argtypes = [callback, wintypes.LPARAM]
+user.EnumChildWindows.argtypes = [wintypes.HWND, callback, wintypes.LPARAM]
 user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
 user.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 user.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 user.GetDlgItem.argtypes = [wintypes.HWND, ctypes.c_int]
 user.GetDlgItem.restype = wintypes.HWND
 user.IsWindow.argtypes = [wintypes.HWND]
+user.IsWindowVisible.argtypes = [wintypes.HWND]
+user.IsWindowEnabled.argtypes = [wintypes.HWND]
+user.GetDlgCtrlID.argtypes = [wintypes.HWND]
+user.GetParent.argtypes = [wintypes.HWND]
+user.GetParent.restype = wintypes.HWND
+user.SetForegroundWindow.argtypes = [wintypes.HWND]
 user.SendMessageTimeoutW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
                                     wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t)]
 user.SendMessageTimeoutW.restype = wintypes.LPARAM
 
 IDOK = 1
-WM_COMMAND = 0x0111
+WM_GETTEXT = 0x000D
+BM_CLICK = 0x00F5
 SMTO_BLOCK_ABORT_IF_HUNG = 0x0003
+STORAGE_ERROR = "数据目录不可用，已停止启动。"
+MOVE_ERROR = "迁移未完成，未切换数据位置。旧数据已保留。"
+MOVE_SUCCESS = "数据已迁移至 "
 
 
 @contextmanager
@@ -47,58 +58,124 @@ def exclusive(root):
         kernel.CloseHandle(handle)
 
 
-def wait_dialog(child, case, timeout):
-    dialog = None
+def window_info(window):
+    pid = wintypes.DWORD()
+    thread = user.GetWindowThreadProcessId(window, ctypes.byref(pid))
+    name = ctypes.create_unicode_buffer(256)
+    user.GetClassNameW(window, name, len(name))
+    # Diagnostics must never include the dialog text or the paths in it.
+    return {"hwnd": window, "pid": pid.value, "thread": thread, "class": name.value,
+            "id": user.GetDlgCtrlID(window), "visible": bool(user.IsWindowVisible(window)),
+            "enabled": bool(user.IsWindowEnabled(window))}
+
+
+def dialog_diagnostics(child):
+    windows = []
 
     @callback
     def inspect(window, _):
-        nonlocal dialog
-        pid = wintypes.DWORD()
-        user.GetWindowThreadProcessId(window, ctypes.byref(pid))
-        if pid.value != child.pid:
+        info = window_info(window)
+        if info["pid"] == child.pid:
+            windows.append(info)
+        return len(windows) < 32
+
+    @callback
+    def inspect_top(window, _):
+        info = window_info(window)
+        if info["pid"] == child.pid:
+            windows.append(info)
+            if len(windows) < 32:
+                user.EnumChildWindows(window, inspect, 0)
+        return len(windows) < 32
+
+    user.EnumWindows(inspect_top, 0)
+    return json.dumps({"pid": child.pid, "exit": child.poll(), "windows": windows})
+
+
+def has_prefix(dialog, pid, prefix):
+    matched = False
+
+    @callback
+    def inspect(window, _):
+        nonlocal matched
+        info = window_info(window)
+        if (info["pid"] != pid or info["class"].lower() != "static"
+                or not info["visible"] or user.GetParent(window) != dialog):
+            return True
+        # GetWindowTextW cannot read another process's controls. Ask only for the
+        # fixed part of the message, before any storage path or OS error details.
+        text = ctypes.create_unicode_buffer(len(prefix) + 1)
+        copied = ctypes.c_size_t()
+        sent = user.SendMessageTimeoutW(window, WM_GETTEXT, len(text), ctypes.addressof(text),
+                                        SMTO_BLOCK_ABORT_IF_HUNG, 500, ctypes.byref(copied))
+        matched = bool(sent) and copied.value == len(prefix) and text.value == prefix
+        return not matched
+
+    user.EnumChildWindows(dialog, inspect, 0)
+    return matched
+
+
+def wait_dialog(child, case, timeout, *, prefix=STORAGE_ERROR):
+    ready = None
+
+    @callback
+    def inspect(window, _):
+        nonlocal ready
+        info = window_info(window)
+        if info["pid"] != child.pid or info["class"] != "#32770" or not info["visible"] or not info["enabled"]:
             return True
         name = ctypes.create_unicode_buffer(256)
-        user.GetClassNameW(window, name, len(name))
-        if name.value != "#32770":
-            return True
         user.GetWindowTextW(window, name, len(name))
-        if name.value == "OpenCode":
-            dialog = window
-        return dialog is None
+        if name.value != "OpenCode":
+            return True
+        # EnumWindows can see the dialog before MessageBoxW has created its controls.
+        # Wait for the owned, visible, enabled IDOK button, not just the top-level HWND.
+        button = user.GetDlgItem(window, IDOK)
+        if button:
+            control = window_info(button)
+            if (control["pid"] == child.pid and control["class"].lower() == "button"
+                    and control["id"] == IDOK and control["visible"] and control["enabled"]
+                    and user.GetParent(button) == window and has_prefix(window, child.pid, prefix)):
+                ready = (window, button)
+        return ready is None
 
     deadline = time.monotonic() + timeout
     while child.poll() is None and time.monotonic() < deadline:
         user.EnumWindows(inspect, 0)
-        if dialog is not None:
-            return dialog
+        if ready is not None:
+            return ready
         time.sleep(0.1)
-    raise SystemExit(f"{case}: missing Desktop storage dialog")
+    raise SystemExit(f"{case}: missing ready Desktop dialog with expected message and IDOK; {dialog_diagnostics(child)}")
 
 
-def startup_error(exe, cwd, env, case):
+def confirm_error(child, case, timeout=40, *, prefix=STORAGE_ERROR):
+    dialog, button = wait_dialog(child, case, timeout, prefix=prefix)
+    # BM_CLICK lets the real Button generate BN_CLICKED. A hand-built WM_COMMAND
+    # skips that path. Activate only this supervised process's dialog; never send keys.
+    foreground = user.SetForegroundWindow(dialog)
+    ctypes.set_last_error(0)
+    delivered = user.SendMessageTimeoutW(button, BM_CLICK, 0, 0, SMTO_BLOCK_ABORT_IF_HUNG,
+                                         3000, ctypes.byref(ctypes.c_size_t()))
+    win_error = ctypes.get_last_error()
+    if not delivered:
+        raise SystemExit(f"{case}: BM_CLICK failed (Win32 error={win_error}); {dialog_diagnostics(child)}")
+    try:
+        exit_code = child.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        stage = "storage dialog remained open" if user.IsWindow(dialog) else "dialog closed but Desktop is still running"
+        raise SystemExit(f"{case}: {stage} after BM_CLICK (foreground={bool(foreground)}); "
+                         f"{dialog_diagnostics(child)}") from None
+    require(exit_code == 1, f"{case}: expected a Desktop storage error and exit 1, got {exit_code}")
+
+
+def startup_error(exe, cwd, env, case, *, prefix=STORAGE_ERROR):
     # --version still executes the real storage bootstrap, but cannot start a service on a regression.
     child = subprocess.Popen([exe, "--version"], cwd=cwd, env=env,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     try:
-        dialog = wait_dialog(child, case, 40)
-        button = user.GetDlgItem(dialog, IDOK)
-        name = ctypes.create_unicode_buffer(32)
-        require(button and user.GetClassNameW(button, name, len(name)) and name.value == "Button",
-                f"{case}: storage dialog has no OK button")
-
-        # Deliver BN_CLICKED with the real control HWND instead of posting a menu-style
-        # command with a null LPARAM. This does not depend on which window has focus.
-        ctypes.set_last_error(0)
-        delivered = user.SendMessageTimeoutW(dialog, WM_COMMAND, IDOK, button, SMTO_BLOCK_ABORT_IF_HUNG,
-                                             3000, ctypes.byref(ctypes.c_size_t()))
-        win_error = ctypes.get_last_error()
-        try:
-            exit_code = child.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            stage = "storage dialog remained open" if user.IsWindow(dialog) else "dialog closed but Desktop is still running"
-            raise SystemExit(f"{case}: {stage} (OK delivered={bool(delivered)}, Win32 error={win_error})") from None
-        require(exit_code == 1, f"{case}: expected a Desktop storage error and exit 1, got {exit_code}")
+        confirm_error(child, case, prefix=prefix)
+        check_no_fallback(cwd)
     finally:
         if child.poll() is None:
             child.kill()
@@ -123,6 +200,12 @@ def simulate_location(app, home, env):
         startup_error(app / "opencode-desktop.exe", home, test_env, case)
         require(not (control / "state/opencode/service.json").exists(), f"{case}: fell back to old storage")
         print("Rejected by CLI and Desktop:", case)
+
+    # A ZIP with its marker but no bootstrap must never become an installed profile.
+    parked = control.rename(app / "saved-data")
+    reject("missing portable bootstrap", "ENOENT")
+    require(not control.exists(), "missing portable bootstrap was silently recreated")
+    parked.rename(control)
 
     (control / "location.required").write_text("1", encoding="ascii")
     reject("missing required pointer", "Missing storage location.json")
@@ -210,12 +293,12 @@ def move_profile(app, home, env, current):
 
     blocked, _ = handoff()
     with exclusive(current):
-        startup_error(exe, home, blocked, "another client using the source")
+        startup_error(exe, home, blocked, "another client using the source", prefix=MOVE_ERROR)
     require(pointer.read_bytes() == before and not target.exists(), "busy profile was migrated")
     ready, expected = handoff()
     helper = subprocess.Popen([exe], cwd=home, env=ready)
     try:
-        wait_dialog(helper, "migration", 180)
+        wait_dialog(helper, "migration", 180, prefix=MOVE_SUCCESS)
         require(json.loads(pointer.read_bytes()) == expected, "helper committed an unexpected location")
     finally:
         # Simulate a process loss before acknowledging the success dialog. The caller restarts

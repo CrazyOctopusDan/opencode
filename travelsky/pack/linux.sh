@@ -33,6 +33,13 @@ fi
 mkdir "$stage/app"
 tar --zstd -xf "dist/desktop/$stem.tar.zst" -C "$stage/app"
 python3 travelsky/pack/verify.py "$target" "$stage/cli" --desktop "$stage/app"
+# Rune loads the X11 keyboard library at window creation. ELF imports and --version miss it.
+rpm -qp --requires "dist/desktop/$stem.rpm" | grep -Fx 'libxkbcommon-x11.so.0()(64bit)'
+dpkg-deb -f "dist/desktop/$stem.deb" Depends | grep -E '(^|, )libxkbcommon-x11-0(,|$)'
+python3 -c 'import ctypes; ctypes.CDLL("libxkbcommon-x11.so.0")'
 # Exercise the relative bin/share layout from another directory, without FUSE or installation.
-xvfb-run -a python3 travelsky/pack/smoke.py "$stage/app"
+xvfb-run -a bash -ec '
+  xdpyinfo >/dev/null
+  exec python3 travelsky/pack/smoke.py "$1"
+' smoke "$stage/app"
 (cd dist/desktop && sha256sum "$stem".* > SHA256SUMS)

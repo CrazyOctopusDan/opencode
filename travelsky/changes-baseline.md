@@ -10,6 +10,15 @@
 - 锁文件保留企业依赖，Bun 1.4.4 冻结安装通过。根/Core/CLI 版本和上报 `toolVersion` 均为 2.6.6。
 - Windows 和 Linux 在各自 Actions runner 内独立执行 Desktop 构建、从最终包解压验收和上传。验收失败不上传；Windows 保留免安装 ZIP / 安装器 / CLI，Linux 保留原归档和 CLI。不在 Mac 打包，不接入上游签名、发版或更新渠道。原生 Actions 产物和内网白屏仍待验证。
 
+## 2026-12-21 解压包启动验收
+
+- 本地合并 `cd8274aa02` 的父提交为 `e17c9d17f8` 和 `209043794a`，前一次合并 `b6431cd371` 的父提交为 `3fecbc24dc` 和 `dbcbf8dc36`。本次使用的 dev 快照与 `v2.6.6`（`bd15a6c20e`）各有 289 和 1 个独有提交。以下两次 Actions 运行都对应更早的 `a761e3cf78`（2.6.3）。
+- [Windows x64](https://github.com/CrazyOctopusDan/opencode/actions/runs/50707330904/job/156480157747) 记录了默认渲染器首帧、输入就绪和本地服务认证成功，在缺少必需指针时未找到确认按钮，未上传 x64 Desktop。首帧标记不能判定内网机器的实际画面。
+- x64 验收在解压包所在的非系统盘建立隔离副本、用户目录和临时目录。缺失便携引导目录、断盘等场景需要 CLI 的指定存储错误，以及 Desktop 自身的存储错误弹窗。检查进程、可见正文固定前缀和可用的确认按钮，点击后要求退出码恰好为 1。迁移失败和成功分别核对前缀，诊断不输出弹窗正文。不得使用安装版或旧环境的存储路径。
+- [Linux](https://github.com/CrazyOctopusDan/opencode/actions/runs/50707330915) 两种架构在首次启动时退出 1，旧脚本未保留 stderr。[x64](https://github.com/actions/runner-images/releases/tag/ubuntu24%2F20261129.29) 和 [arm64](https://github.com/actions/runner-images/releases/tag/ubuntu24-arm64%2F20261213.212) 镜像的软件清单及任务安装记录均未列出 `libxkbcommon-x11-0`。[旧版](https://github.com/anomalyco/rune/blob/d8d023646447a5d64c9ee0eac125885314c74e19/crates/rune-window/src/unix/xkb/mod.rs#L246-L249) 和 [本版 Rune](https://github.com/anomalyco/rune/blob/8e65b9f28716b40580c1c02d84c0c8da70811205/crates/rune-window/src/unix/xkb/mod.rs#L246-L249) 的 X11 初始化都动态加载 `libxkbcommon-x11.so.0`，单看 ELF 导入和版本号会漏掉它。
+- deb 和 rpm 声明该依赖，使用 tar.zst 或 AppImage 的 X11 主机也需提供此库。工作流在 Xvfb 下核对显示连接、首帧、输入就绪和认证服务，启动失败时保留最多 8 KiB 经筛选的日志。仍需原生运行验证修复效果。
+- 在 `travelsky/pack` 执行 `python -m unittest -v test_smoke.py test_windows_storage.py`。归档摘要检查使用 Python 3.11 起提供的 `hashlib.file_digest`，两条工作流均选用 3.12。Windows 原生弹窗用例只在 Windows 运行。脚本测试不替代最终归档解压、真实迁移助手、重启和内网实机验收。
+
 ## 架构与认证边界
 
 - 企业协议/状态接入当前 Schema → Core / Protocol → Server → Client / CLI / Rune 分层，依赖方向遵循根 `AGENTS.md`。Core 不直接读取进程环境；CLI 宿主解析配置，经 Server options 注入。独立嵌入 Core 时未配置的企业模式保持关闭。
@@ -39,7 +48,7 @@
 - 文件统计采用最终差异，撤销的改动不重复累计。覆盖 Git 与非 Git 目录，工具元数据作为适用回退；临时快照不在用户目录创建 `.git` 或改写用户索引。行数为非负整数。
 - `record/saveGeneration` 返回 qaid 且存在文件变化时，再调用 `record/addAdoption`。同主机、同 Cookie；网络超时或上报失败不阻塞正常会话完成。不把客户端去重描述为后端恰好一次交付保证。
 - CLI/Desktop 分别使用 `opencode-cli` / `opencode-desktop`；共享服务时保留 prompt 的 Desktop 来源。`ideVersion`、`adoptedContent` 保持空字符串。
-- 实际 payload 的 `toolVersion` 必须等于合入上游的发布短版本，与合并后根/Core/CLI 版本一致，最多 15 字符、不带开发后缀。当前为 2.6.3；以后随上游更新，不能固化。对应回归在 `packages/core/test/travelsky/metric.test.ts`。
+- 实际 payload 的 `toolVersion` 必须等于合入上游的发布短版本，与合并后根/Core/CLI 版本一致，最多 15 字符、不带开发后缀。当前为 2.6.6，以后随上游更新，不能固化。对应回归在 `packages/core/test/travelsky/metric.test.ts`。
 
 ## Windows / Linux 交付
 

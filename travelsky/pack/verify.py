@@ -13,6 +13,13 @@ def require(condition, message):
         raise SystemExit(message)
 
 
+def check_no_fallback(home):
+    require(not (home / "ignored").exists(), "an inherited data path was used")
+    require(not (home / "Local/OpenCode-Sapphire").exists(), "ZIP used installed storage")
+    for base in ("Local", "Roaming"):
+        require(not any((home / base).glob("rune-opencode*")), "ZIP used the default Desktop profile")
+
+
 def digest(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
