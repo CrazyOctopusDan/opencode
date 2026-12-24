@@ -24,8 +24,6 @@ user.EnumChildWindows.argtypes = [wintypes.HWND, callback, wintypes.LPARAM]
 user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
 user.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 user.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-user.GetDlgItem.argtypes = [wintypes.HWND, ctypes.c_int]
-user.GetDlgItem.restype = wintypes.HWND
 user.IsWindow.argtypes = [wintypes.HWND]
 user.IsWindowVisible.argtypes = [wintypes.HWND]
 user.IsWindowEnabled.argtypes = [wintypes.HWND]
@@ -38,6 +36,7 @@ user.SendMessageTimeoutW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPAR
 user.SendMessageTimeoutW.restype = wintypes.LPARAM
 
 IDOK = 1
+IDCANCEL = 2
 WM_GETTEXT = 0x000D
 BM_CLICK = 0x00F5
 SMTO_BLOCK_ABORT_IF_HUNG = 0x0003
@@ -92,15 +91,20 @@ def dialog_diagnostics(child):
     return json.dumps({"pid": child.pid, "exit": child.poll(), "windows": windows})
 
 
-def has_prefix(dialog, pid, prefix):
+def confirmation_button(dialog, pid, prefix):
+    buttons = []
     matched = False
 
     @callback
     def inspect(window, _):
         nonlocal matched
         info = window_info(window)
-        if (info["pid"] != pid or info["class"].lower() != "static"
-                or not info["visible"] or user.GetParent(window) != dialog):
+        if user.GetParent(window) != dialog:
+            return True
+        if info["class"].lower() == "button":
+            buttons.append(info)
+            return True
+        if matched or info["pid"] != pid or info["class"].lower() != "static" or not info["visible"]:
             return True
         # GetWindowTextW cannot read another process's controls. Ask only for the
         # fixed part of the message, before any storage path or OS error details.
@@ -109,10 +113,17 @@ def has_prefix(dialog, pid, prefix):
         sent = user.SendMessageTimeoutW(window, WM_GETTEXT, len(text), ctypes.addressof(text),
                                         SMTO_BLOCK_ABORT_IF_HUNG, 500, ctypes.byref(copied))
         matched = bool(sent) and copied.value == len(prefix) and text.value == prefix
-        return not matched
+        return True
 
     user.EnumChildWindows(dialog, inspect, 0)
-    return matched
+    # MessageBoxW(MB_OK) returns IDOK, but its only button on windows-2025 has
+    # control ID 2. Count all buttons first so OK/Cancel and Retry/Cancel never qualify.
+    if not matched or len(buttons) != 1:
+        return None
+    button = buttons[0]
+    if button["pid"] == pid and button["id"] in (IDOK, IDCANCEL) and button["visible"] and button["enabled"]:
+        return button["hwnd"]
+    return None
 
 
 def wait_dialog(child, case, timeout, *, prefix=STORAGE_ERROR):
@@ -129,14 +140,9 @@ def wait_dialog(child, case, timeout, *, prefix=STORAGE_ERROR):
         if name.value != "OpenCode":
             return True
         # EnumWindows can see the dialog before MessageBoxW has created its controls.
-        # Wait for the owned, visible, enabled IDOK button, not just the top-level HWND.
-        button = user.GetDlgItem(window, IDOK)
+        button = confirmation_button(window, child.pid, prefix)
         if button:
-            control = window_info(button)
-            if (control["pid"] == child.pid and control["class"].lower() == "button"
-                    and control["id"] == IDOK and control["visible"] and control["enabled"]
-                    and user.GetParent(button) == window and has_prefix(window, child.pid, prefix)):
-                ready = (window, button)
+            ready = (window, button)
         return ready is None
 
     deadline = time.monotonic() + timeout
@@ -145,7 +151,8 @@ def wait_dialog(child, case, timeout, *, prefix=STORAGE_ERROR):
         if ready is not None:
             return ready
         time.sleep(0.1)
-    raise SystemExit(f"{case}: missing ready Desktop dialog with expected message and IDOK; {dialog_diagnostics(child)}")
+    raise SystemExit(f"{case}: missing ready Desktop dialog with expected message and single OK button; "
+                     f"{dialog_diagnostics(child)}")
 
 
 def confirm_error(child, case, timeout=40, *, prefix=STORAGE_ERROR):

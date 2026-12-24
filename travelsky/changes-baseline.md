@@ -19,6 +19,10 @@
 - deb 和 rpm 声明该依赖，使用 tar.zst 或 AppImage 的 X11 主机也需提供此库。工作流在 Xvfb 下核对显示连接、首帧、输入就绪和认证服务，启动失败时保留最多 8 KiB 经筛选的日志。仍需原生运行验证修复效果。
 - 在 `travelsky/pack` 执行 `python -m unittest -v test_smoke.py test_windows_storage.py`。归档摘要检查使用 Python 3.11 起提供的 `hashlib.file_digest`，两条工作流均选用 3.12。Windows 原生弹窗用例只在 Windows 运行。脚本测试不替代最终归档解压、真实迁移助手、重启和内网实机验收。
 
+## 2026-12-24 原生弹窗验收
+
+- [Windows x64 原生回归](https://github.com/CrazyOctopusDan/opencode/actions/runs/51524083182/job/159244620972) 中，`MessageBoxW(MB_OK)` 的唯一按钮控件 ID 为 2。控件 ID 和对话框返回值是两个不同的值。验收应核对受管进程、弹窗正文前缀和所有直属按钮，只有单个可用的确认按钮才可点击。原生用例仍要求 `MessageBoxW` 返回 `IDOK`，存储失败仍要求进程退出码为 1。带“取消”或“是/否”的多按钮窗口不得代为操作。
+
 ## 架构与认证边界
 
 - 企业协议/状态接入当前 Schema → Core / Protocol → Server → Client / CLI / Rune 分层，依赖方向遵循根 `AGENTS.md`。Core 不直接读取进程环境；CLI 宿主解析配置，经 Server options 注入。独立嵌入 Core 时未配置的企业模式保持关闭。

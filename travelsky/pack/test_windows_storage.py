@@ -54,8 +54,9 @@ class StorageDialog(unittest.TestCase):
 
     def test_loader_and_success_messages_are_not_storage_errors(self):
         with tempfile.TemporaryDirectory() as folder:
-            for body in ("Could not load DLL", "其他失败。数据目录不可用，已停止启动。", "数据已迁移至 X"):
-                with self.subTest(body=body), message_box(folder, body=body) as child:
+            for body, flags in (("Could not load DLL", 0x10), ("其他失败。数据目录不可用，已停止启动。", 0x10),
+                                ("数据已迁移至 X", 0x40)):
+                with self.subTest(body=body), message_box(folder, body=body, flags=flags) as child:
                     self.driver.wait_dialog(child, "decoy ready", 10, prefix=body)
                     with self.assertRaisesRegex(SystemExit, "missing ready") as failure:
                         self.driver.confirm_error(child, "wrong message", timeout=0.5)
@@ -76,17 +77,19 @@ class StorageDialog(unittest.TestCase):
                 self.driver.confirm_error(child, "no dialog", timeout=5)
             self.assertEqual(child.wait(timeout=5), 1)
 
-    def test_missing_idok_cannot_click_another_process(self):
+    def test_multiple_buttons_and_another_process_are_rejected(self):
         with tempfile.TemporaryDirectory() as folder:
-            with message_box(folder) as decoy, message_box(folder, flags=0x14) as child:
-                # MB_YESNO has no IDOK. An identically titled dialog in another PID
-                # must neither satisfy the wait nor receive the confirmation.
+            with message_box(folder) as decoy:
                 self.driver.wait_dialog(decoy, "decoy ready", 10)
-                with self.assertRaisesRegex(SystemExit, "missing ready") as failure:
-                    self.driver.confirm_error(child, "no IDOK", timeout=1)
-                self.assertNotIn("synthetic-private-body", str(failure.exception))
-                self.assertIsNone(child.poll())
-                self.assertIsNone(decoy.poll())
+                # MB_OKCANCEL, MB_YESNO, MB_RETRYCANCEL. The last has just one
+                # button with a candidate control ID, but that button is Cancel.
+                for flags in (0x11, 0x14, 0x15):
+                    with self.subTest(flags=flags), message_box(folder, flags=flags) as child:
+                        with self.assertRaisesRegex(SystemExit, "missing ready") as failure:
+                            self.driver.confirm_error(child, "multiple buttons", timeout=1)
+                        self.assertNotIn("synthetic-private-body", str(failure.exception))
+                        self.assertIsNone(child.poll())
+                        self.assertIsNone(decoy.poll())
 
 
 if __name__ == "__main__":
