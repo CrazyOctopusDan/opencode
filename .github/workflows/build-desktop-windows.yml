@@ -163,7 +163,8 @@ jobs:
       - name: Verify portable bootstrap, overrides and exclusive Windows file handles
         if: matrix.arch == 'x64'
         working-directory: packages/cli
-        run: bun test test/portable.test.ts
+        # The real PowerShell lock holder needs the CLI suite's Windows process startup budget.
+        run: bun run test test/portable.test.ts
       - name: Verify Windows long-path worktrees
         if: matrix.arch == 'x64'
         working-directory: packages/core
