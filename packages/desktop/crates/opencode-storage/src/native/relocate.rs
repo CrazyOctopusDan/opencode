@@ -2,12 +2,12 @@
 //! source is opened for writing, even when SQLite needs to recover a WAL.
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+use rune_sha::Sha256;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Location {
@@ -101,9 +101,17 @@ fn reader(path: &Path) -> io::Result<File> {
 }
 
 fn hash(path: &Path) -> io::Result<[u8; 32]> {
+    let mut file = reader(path)?;
     let mut sha = Sha256::new();
-    io::copy(&mut reader(path)?, &mut sha)?;
-    Ok(sha.finalize().into())
+    let mut buf = [0; 64 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => return Ok(sha.finalize()),
+            Ok(n) => sha.update(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 type Manifest = BTreeMap<PathBuf, Option<[u8; 32]>>;

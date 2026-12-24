@@ -7,8 +7,8 @@ use std::time::Duration;
 use opencode_kit::client::Server;
 use rune::{El, SecretInput, TextEdit, Tx, col, text};
 use rune_kit::{ButtonVariant, TextInput};
+use rune_sha::Sha256;
 use serde_json::json;
-use sha2::{Digest, Sha256};
 
 use super::runtime;
 use crate::App;
@@ -150,7 +150,8 @@ fn run(s: &mut App, event: Event, tx: &mut Tx) {
         } else {
             server.base.clone()
         };
-        let service = format!("opencode.travelsky.{:x}", Sha256::digest(identity.as_bytes()));
+        let digest = rune_sha::hex_lower(&Sha256::digest(identity.as_bytes()));
+        let service = format!("opencode.travelsky.{digest}");
         let mut warning = false;
         let next = if logout {
             if local {
@@ -295,6 +296,7 @@ pub(crate) fn view(s: &App, p: &Pal) -> El {
                 k,
                 p.field_selection,
                 &gate.password,
+                "密码",
                 "密码",
                 false,
                 "travelsky-password",
