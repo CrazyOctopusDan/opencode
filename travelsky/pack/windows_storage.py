@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
+from functools import partial
 import json
 import shutil
 import sqlite3
@@ -189,7 +190,19 @@ def startup_error(exe, cwd, env, case, *, prefix=STORAGE_ERROR):
             child.wait(timeout=10)
 
 
+def reject_storage(app, home, env, case, reason, **overrides):
+    test_env = {**env, **overrides}
+    result = subprocess.run([app / "opencode-cli.exe", "debug", "paths"], cwd=home, env=test_env,
+                            capture_output=True, timeout=40)
+    require(result.returncode == 1 and b"Cannot initialize OpenCode storage." in result.stderr
+            and reason.encode() in result.stderr, f"{case}: CLI did not report the expected storage error")
+    startup_error(app / "opencode-desktop.exe", home, test_env, case)
+    require(not (app / "data/state/opencode/service.json").exists(), f"{case}: fell back to old storage")
+    print("Rejected by CLI and Desktop:", case)
+
+
 def simulate_location(app, home, env):
+    reject = partial(reject_storage, app, home, env)
     control = app / "data"
     target = home.parent / "移动后 数据" / "OpenCodeData"
     identity = uuid.uuid4().hex
@@ -198,23 +211,9 @@ def simulate_location(app, home, env):
     def point(root, token=identity):
         pointer.write_text(json.dumps({"version": 1, "root": str(root), "id": token}), encoding="utf-8")
 
-    def reject(case, reason, **overrides):
-        test_env = {**env, **overrides}
-        result = subprocess.run([app / "opencode-cli.exe", "debug", "paths"], cwd=home, env=test_env,
-                                capture_output=True, timeout=40)
-        require(result.returncode == 1 and b"Cannot initialize OpenCode storage." in result.stderr
-                and reason.encode() in result.stderr, f"{case}: CLI did not report the expected storage error")
-        startup_error(app / "opencode-desktop.exe", home, test_env, case)
-        require(not (control / "state/opencode/service.json").exists(), f"{case}: fell back to old storage")
-        print("Rejected by CLI and Desktop:", case)
-
-    # A ZIP with its marker but no bootstrap must never become an installed profile.
-    parked = control.rename(app / "saved-data")
-    reject("missing portable bootstrap", "ENOENT")
-    require(not control.exists(), "missing portable bootstrap was silently recreated")
-    parked.rename(control)
-
-    (control / "location.required").write_text("1", encoding="ascii")
+    # Confirm both launches released the real migration lock before changing the pointer.
+    with exclusive(control):
+        (control / "location.required").write_text("1", encoding="ascii")
     reject("missing required pointer", "Missing storage location.json")
     missing = home.parent / "未连接的磁盘" / "OpenCodeData"
     point(missing)

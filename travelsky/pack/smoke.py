@@ -230,10 +230,15 @@ def main(source, standalone=None):
             smoke(source, home, env, home, version, check_ui=True)
             return
 
-        from windows_storage import move_profile, simulate_location
+        from windows_storage import move_profile, reject_storage, simulate_location
 
         require({file.name for file in (source / "data").iterdir()} == {"README.txt"}, "use a fresh ZIP extraction")
-        app = shutil.copytree(source, work / "解压 verification" / "win-unpacked")
+        # Exercise missing bootstrap before first use. Windows can deny renaming a used profile tree.
+        app = shutil.copytree(source, work / "解压 verification" / "win-unpacked",
+                              ignore=lambda folder, _: {"data"} if Path(folder) == source else set())
+        reject_storage(app, home, env, "missing portable bootstrap", "ENOENT")
+        require(not (app / "data").exists(), "missing portable bootstrap was silently recreated")
+        shutil.copytree(source / "data", app / "data")
         if standalone:
             check_paths(standalone / "opencode.exe", home, env, standalone / "data")
         with synthetic() as company:
