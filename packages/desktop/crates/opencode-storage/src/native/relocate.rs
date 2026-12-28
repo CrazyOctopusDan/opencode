@@ -38,6 +38,12 @@ fn invalid(path: &Path, why: &str) -> io::Error {
     io::Error::other(format!("{} — {why}", path.display()))
 }
 
+/// Keep a short, path-free diagnostic ahead of the local error details. Support
+/// and the Windows smoke test can identify the failing step without quoting paths.
+pub fn stage_error(code: &'static str) -> impl Fn(io::Error) -> io::Error {
+    move |error| io::Error::other(format!("[{code}] {error}"))
+}
+
 /// Refuse links, including Windows directory junctions, at every existing level.
 pub fn plain(path: &Path) -> io::Result<()> {
     for part in path.ancestors() {
@@ -208,7 +214,8 @@ fn database(name: &str) -> bool {
 }
 
 fn verify_sqlite(file: &Path, entries: &Manifest, sources: &[(PathBuf, PathBuf)]) -> io::Result<()> {
-    let error = |e: rusqlite::Error| invalid(file, &e.to_string());
+    let code = if file.ends_with(DESKTOP) { "M-RUNESQL" } else if file.ends_with(MAIN) { "M-MAINSQL" } else { "M-SQL" };
+    let error = |e: rusqlite::Error| stage_error(code)(invalid(file, &e.to_string()));
     let mut wal = file.as_os_str().to_owned();
     wal.push("-wal");
     let size = match fs::metadata(wal) {
@@ -217,7 +224,7 @@ fn verify_sqlite(file: &Path, entries: &Manifest, sources: &[(PathBuf, PathBuf)]
         Err(e) => return Err(e),
     };
     if file.metadata()?.len() < 100 {
-        return Err(invalid(file, "incomplete database"));
+        return Err(stage_error("M-SIZE")(invalid(file, "incomplete database")));
     }
     let db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(error)?;
     db.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA trusted_schema=OFF").map_err(error)?;
@@ -229,17 +236,18 @@ fn verify_sqlite(file: &Path, entries: &Manifest, sources: &[(PathBuf, PathBuf)]
         Ok((r.get(0)?, r.get(1)?, r.get(2)?))
     }).map_err(error)?;
     if busy != 0 || pages != copied || (size > 0 && (pages < 0 || size != 32 + pages as u64 * (u64::from(page) + 24))) {
-        return Err(invalid(file, "incomplete WAL checkpoint"));
+        let code = if file.ends_with(DESKTOP) { "M-RUNEWAL" } else if file.ends_with(MAIN) { "M-MAINWAL" } else { "M-WAL" };
+        return Err(stage_error(code)(invalid(file, "incomplete WAL checkpoint")));
     }
     let result: String = db.query_row("PRAGMA integrity_check(1)", [], |r| r.get(0)).map_err(error)?;
     if result != "ok" {
-        return Err(invalid(file, &result));
+        return Err(stage_error("M-CHECK")(invalid(file, &result)));
     }
     if db.prepare("PRAGMA foreign_key_check").map_err(error)?.exists([]).map_err(error)? {
-        return Err(invalid(file, "数据库外键校验失败。"));
+        return Err(stage_error("M-FK")(invalid(file, "数据库外键校验失败。")));
     }
     if file.ends_with(MAIN) {
-        references::verify(&db, file, entries, sources)?;
+        references::verify(&db, file, entries, sources).map_err(stage_error("M-REF"))?;
     }
     db.close().map_err(|(_, e)| error(e))
 }
@@ -313,16 +321,16 @@ pub fn migrate(
     }
     let stage = parent.join(format!(".opencode-{}.partial", next.id));
     let mut guards = Vec::new();
-    let entries = scan(sources, &mut guards)?;
+    let entries = scan(sources, &mut guards).map_err(stage_error("M-SCAN"))?;
     if !sources.is_empty() && !entries.get(Path::new(DESKTOP)).is_some_and(Option::is_some) {
-        return Err(invalid(home, "desktop settings database missing"));
+        return Err(stage_error("M-DESKTOP")(invalid(home, "desktop settings database missing")));
     }
     let main = entries.get(Path::new(MAIN)).is_some_and(Option::is_some);
     if !main && (had_service_db || expected.map_or(home, |old| &old.root).join(REQUIRED).try_exists()?) {
-        return Err(invalid(home, "原服务数据库缺失，未迁移。"));
+        return Err(stage_error("M-DB")(invalid(home, "原服务数据库缺失，未迁移。")));
     }
-    publication::begin(home, expected, next, publish)?;
-    create_private(&stage)?;
+    publication::begin(home, expected, next, publish).map_err(stage_error("M-JOURNAL"))?;
+    create_private(&stage).map_err(stage_error("M-ACL"))?;
     for name in FOLDERS {
         fs::create_dir(stage.join(name))?;
     }
@@ -334,14 +342,14 @@ pub fn migrate(
         fs::create_dir_all(stage.join("share/opencode"))?;
         for (relative, content) in &entries {
             if main_file(relative) {
-                copy(&stage, sources, relative, content.as_ref())?;
+                copy(&stage, sources, relative, content.as_ref()).map_err(stage_error("M-MAIN"))?;
             }
         }
         verify_sqlite(&stage.join(MAIN), &entries, sources)?;
     }
     for (relative, content) in &entries {
         if !main || !main_file(relative) {
-            copy(&stage, sources, relative, content.as_ref())?;
+            copy(&stage, sources, relative, content.as_ref()).map_err(stage_error("M-COPY"))?;
         }
     }
     for (relative, content) in &entries {
@@ -349,17 +357,17 @@ pub fn migrate(
             verify_sqlite(&stage.join(relative), &entries, sources)?;
         }
     }
-    if scan(sources, &mut Vec::new())? != entries {
-        return Err(invalid(home, "source changed during migration"));
+    if scan(sources, &mut Vec::new()).map_err(stage_error("M-RESCAN"))? != entries {
+        return Err(stage_error("M-CHANGED")(invalid(home, "source changed during migration")));
     }
     if !sources.is_empty() {
-        references::save(&stage, sources, expected, next)?;
+        references::save(&stage, sources, expected, next).map_err(stage_error("M-HISTORY"))?;
         write_new(&stage.join(".opencode-desktop-required"), &[])?;
     }
     if main {
         write_new(&stage.join(REQUIRED), &[])?;
     }
-    publication::commit(home, expected, next, &stage, publish)
+    publication::commit(home, expected, next, &stage, publish).map_err(stage_error("M-PUBLISH"))
 }
 
 fn copy(stage: &Path, sources: &[(PathBuf, PathBuf)], relative: &Path, content: Option<&Content>) -> io::Result<()> {

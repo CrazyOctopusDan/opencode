@@ -7,7 +7,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use opencode_storage::native::relocate::{self, Location};
+use opencode_storage::native::relocate::{self, Location, stage_error};
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
 use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW};
@@ -107,8 +107,8 @@ pub(super) fn initialize(home: &Path, target: &Path) -> io::Result<()> {
 }
 
 fn validate(home: &Path, root: Option<&Path>, target: &Path) -> io::Result<Vec<(PathBuf, PathBuf)>> {
-    destination(home, target)?;
-    let paths = sources(root)?;
+    destination(home, target).map_err(stage_error("M-TARGET"))?;
+    let paths = sources(root).map_err(stage_error("M-SOURCE"))?;
     if root.is_some_and(|r| overlap(r, target))
         || paths.iter().any(|(dir, _)| overlap(dir, target))
     {
@@ -199,8 +199,8 @@ fn perform(id: &str) -> io::Result<PathBuf> {
         return Err(io::Error::other("迁移请求不匹配。"));
     }
     fs::remove_file(path)?;
-    wait_for_exit(request.pid)?;
-    let _desktop = lock(&home, "desktop.lock", true)?;
+    wait_for_exit(request.pid).map_err(stage_error("M-EXIT"))?;
+    let _desktop = lock(&home, "desktop.lock", true).map_err(stage_error("M-WINDOW"))?;
     if home.join(relocate::PENDING).try_exists()? || relocate::location(&home)? != request.from {
         return Err(io::Error::other("数据路径已变更，请重新选择。"));
     }
@@ -214,18 +214,19 @@ fn perform(id: &str) -> io::Result<PathBuf> {
     let state = &paths[2].0;
     if state.try_exists()? {
         relocate::plain(state)?;
-        crate::servers::sidecar::migration::stop(state)?;
+        crate::servers::sidecar::migration::stop(state).map_err(stage_error("M-STOP"))?;
     }
     // Any new CLI between stopping the service and taking this lock aborts the move.
     // These handles outlive BOTH renames, including the final location.json replacement.
-    let _users = lock(&home, "use.lock", true)?;
-    let _root = request.from.as_ref().map(|loc| lock(&loc.root, "use.lock", true)).transpose()?;
+    let _users = lock(&home, "use.lock", true).map_err(stage_error("M-USERS"))?;
+    let _root = request.from.as_ref().map(|loc| lock(&loc.root, "use.lock", true))
+        .transpose().map_err(stage_error("M-LOCK"))?;
     for name in ["service.json", "service-local.json"] {
         if state.join(name).try_exists()? {
             return Err(io::Error::other("本地服务尚未完全停止，迁移已取消。"));
         }
     }
-    preflight(&request.next.root, &paths)?;
+    preflight(&request.next.root, &paths).map_err(stage_error("M-PREFLIGHT"))?;
     let source = relocate::Source::Existing { paths: &paths, had_service_db: request.had_service_db };
     if let Err(error) = relocate::migrate(
         &home, request.from.as_ref(), source, &request.next, volume::create_private, publish,
@@ -243,7 +244,7 @@ pub(super) fn run_if_requested() {
     let path = match perform(&id.to_string_lossy()) {
         Ok(path) => path,
         Err(error) => {
-            notice(&format!("迁移未完成，未切换数据位置。旧数据已保留。\n{error}"), true);
+            notice(&format!("迁移未完成，未切换数据位置。旧数据已保留。 {error}"), true);
             std::process::exit(1);
         }
     };

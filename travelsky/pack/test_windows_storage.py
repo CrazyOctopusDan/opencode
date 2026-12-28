@@ -52,6 +52,17 @@ class StorageDialog(unittest.TestCase):
                     self.driver.confirm_error(child, "wrong failure", timeout=0.5)
                 self.driver.confirm_error(child, "busy source", prefix=self.driver.MOVE_ERROR)
 
+    def test_migration_rejects_unrelated_failure_without_logging_details(self):
+        with tempfile.TemporaryDirectory() as folder:
+            body = self.driver.MOVE_ERROR + " [M-LOCK]"
+            with message_box(folder, body=body) as child:
+                for prefix in (self.driver.MOVE_SUCCESS, self.driver.MOVE_ERROR + " [M-WAL]"):
+                    with self.assertRaisesRegex(SystemExit, r"unexpected migration failure \(M-LOCK\)$") as failure:
+                        self.driver.wait_dialog(child, "fixture", 5, prefix=prefix)
+                    self.assertNotIn("synthetic-private-body", str(failure.exception))
+                    self.assertIsNone(child.poll())
+                self.driver.confirm_error(child, "busy source", prefix=body)
+
     def test_loader_and_success_messages_are_not_storage_errors(self):
         with tempfile.TemporaryDirectory() as folder:
             for body, flags in (("Could not load DLL", 0x10), ("其他失败。数据目录不可用，已停止启动。", 0x10),

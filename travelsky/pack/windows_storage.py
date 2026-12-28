@@ -6,6 +6,7 @@ from ctypes import wintypes
 from functools import partial
 from pathlib import Path
 import json
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -96,7 +97,7 @@ def dialog_diagnostics(child):
     return json.dumps({"pid": child.pid, "exit": child.poll(), "windows": windows})
 
 
-def confirmation_button(dialog, pid, prefix, choice=None):
+def confirmation_button(dialog, pid, prefix, choice=None, *, failures=None):
     buttons = []
     matched = False
 
@@ -113,11 +114,23 @@ def confirmation_button(dialog, pid, prefix, choice=None):
             return True
         # GetWindowTextW cannot read another process's controls. Ask only for the
         # fixed part of the message, before any storage path or OS error details.
-        text = ctypes.create_unicode_buffer(len(prefix) + 1)
-        copied = ctypes.c_size_t()
-        sent = user.SendMessageTimeoutW(window, WM_GETTEXT, len(text), ctypes.addressof(text),
-                                        SMTO_BLOCK_ABORT_IF_HUNG, 500, ctypes.byref(copied))
-        matched = bool(sent) and copied.value == len(prefix) and text.value == prefix
+        def start(limit):
+            text = ctypes.create_unicode_buffer(limit + 1)
+            copied = ctypes.c_size_t()
+            sent = user.SendMessageTimeoutW(window, WM_GETTEXT, len(text), ctypes.addressof(text),
+                                            SMTO_BLOCK_ABORT_IF_HUNG, 500, ctypes.byref(copied))
+            return text.value if sent and copied.value == limit else ""
+
+        matched = start(len(prefix)) == prefix
+        if not matched and failures is not None and start(len(MOVE_ERROR)) == MOVE_ERROR:
+            # Never log dialog text. Only consume the fixed diagnostic before local error details.
+            code = "unclassified"
+            for n in range(2, 10):
+                tag = start(len(MOVE_ERROR) + 5 + n).removeprefix(MOVE_ERROR)
+                if re.fullmatch(r" \[M-[A-Z]{2,9}\]", tag):
+                    code = tag[2:-1]
+                    break
+            failures.append(code)
         return True
 
     user.EnumChildWindows(dialog, inspect, 0)
@@ -139,6 +152,7 @@ def confirmation_button(dialog, pid, prefix, choice=None):
 
 def wait_dialog(child, case, timeout, *, prefix=STORAGE_ERROR, choice=None):
     ready = None
+    failures = [] if prefix == MOVE_SUCCESS or prefix.startswith(MOVE_ERROR + " ") else None
 
     @callback
     def inspect(window, _):
@@ -151,7 +165,7 @@ def wait_dialog(child, case, timeout, *, prefix=STORAGE_ERROR, choice=None):
         if name.value != "OpenCode":
             return True
         # EnumWindows can see the dialog before MessageBoxW has created its controls.
-        button = confirmation_button(window, child.pid, prefix, choice)
+        button = confirmation_button(window, child.pid, prefix, choice, failures=failures)
         if button:
             ready = (window, button)
         return ready is None
@@ -161,6 +175,8 @@ def wait_dialog(child, case, timeout, *, prefix=STORAGE_ERROR, choice=None):
         user.EnumWindows(inspect, 0)
         if ready is not None:
             return ready
+        if failures:
+            raise SystemExit(f"{case}: unexpected migration failure ({failures[0]})")
         time.sleep(0.1)
     raise SystemExit(f"{case}: missing ready Desktop dialog with expected message and single OK button; "
                      f"{dialog_diagnostics(child)}")
@@ -338,7 +354,9 @@ def move_profile(app, home, env, current):
             shutil.copyfile(str(source) + suffix, str(db) + suffix)
     finally:
         conn.close()
-    original = {p: digest(p) for p in (db, db.with_name(db.name + "-wal"), attachment,
+    main = current / "share/opencode/opencode.db"
+    require(main.is_file() and main.stat().st_size >= 100, "synthetic service database was not initialized")
+    original = {p: digest(p) for p in (main, db, db.with_name(db.name + "-wal"), attachment,
                                       current / "desktop/data/rune-opencode/opencode.sqlite")}
 
     def handoff():
@@ -353,14 +371,14 @@ def move_profile(app, home, env, current):
 
     blocked, _ = handoff()
     with exclusive(current):
-        startup_error(exe, home, blocked, "another client using the source", prefix=MOVE_ERROR)
+        startup_error(exe, home, blocked, "another client using the source", prefix=MOVE_ERROR + " [M-LOCK]")
     require(pointer.read_bytes() == before and not target.exists(), "busy profile was migrated")
     # A truncated WAL is not a successful checkpoint, even if SQLite opens an older snapshot.
     wal = db.with_name(db.name + "-wal")
     full = wal.read_bytes()
     wal.write_bytes(full[:-1])
     broken, _ = handoff()
-    startup_error(exe, home, broken, "incomplete WAL", prefix=MOVE_ERROR)
+    startup_error(exe, home, broken, "incomplete WAL", prefix=MOVE_ERROR + " [M-WAL]")
     require(pointer.read_bytes() == before and not target.exists(), "damaged WAL was published")
     require(wal.read_bytes() == full[:-1], "source WAL was modified")
     wal.write_bytes(full)
