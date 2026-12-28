@@ -1,6 +1,7 @@
 export * as NpmConfig from "./npm-config.js"
 
 import { fileURLToPath } from "url"
+import path from "node:path"
 import { Effect } from "effect"
 
 export const load = (dir: string) =>
@@ -30,7 +31,21 @@ export const load = (dir: string) =>
       return config.flat as Record<string, unknown>
     },
     catch: (cause) => cause,
-  }).pipe(Effect.orElseSucceed(() => ({}) as Record<string, unknown>))
+  }).pipe(
+    Effect.orElseSucceed(() => ({}) as Record<string, unknown>),
+    // A broken npmrc or an unavailable npm config loader must not send the installer back to AppData.
+    Effect.map((config): Record<string, unknown> => {
+      if (typeof process === "undefined" || process.platform !== "win32" || !process.env.OPENCODE_PORTABLE_ROOT)
+        return config
+      const cache = path.join(process.env.OPENCODE_PORTABLE_ROOT, "cache", "opencode", "npm-cache")
+      return {
+        ...config,
+        cache: path.join(cache, "_cacache"),
+        npxCache: path.join(cache, "_npx"),
+        tufCache: path.join(cache, "_tuf"),
+      }
+    }),
+  )
 
 export const registry = (dir: string) =>
   load(dir).pipe(

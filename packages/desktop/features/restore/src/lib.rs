@@ -398,7 +398,10 @@ fn take_drafts(host: &mut dyn RestoreHost, drafts: &[(TabKey, Value)], record_wr
             }
             continue;
         }
-        let draft = draft_doc::decode(d);
+        let mut draft = draft_doc::decode(d);
+        if !draft.parked.paths.is_empty() {
+            host.relocate_draft_paths(key, &mut draft.parked.paths);
+        }
         let parked_kept = draft.parked.worth_keeping(&draft.text);
         let keep_owner = !draft.text.trim().is_empty() || parked_kept || draft.shell;
         {

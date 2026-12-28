@@ -12,10 +12,30 @@ const folders = {
   TEMP: "tmp",
   TMP: "tmp",
   TMPDIR: "tmp",
+  BUN_TMPDIR: "tmp",
 }
+const caches = { BUN_INSTALL_CACHE_DIR: "bun", NPM_CONFIG_CACHE: "npm-cache" }
+const databases = [
+  [".opencode-db-required", "share/opencode/opencode.db"],
+  [".opencode-desktop-required", "desktop/data/rune-opencode/opencode.sqlite"],
+] as const
+
+// Newly initialized roots cannot require a DB until the service has actually booted.
+// A later missing file must never silently turn existing history into an empty profile.
+export function protectDatabases(root: string) {
+  for (const [required, file] of databases) {
+    const marker = path.join(root, required)
+    if (exists(marker)) continue
+    const db = fs.lstatSync(path.join(root, file), { throwIfNoEntry: false })
+    if (!db?.isFile() || db.size < 100) continue
+    const fd = fs.openSync(marker, "ax")
+    fs.closeSync(fd)
+  }
+}
+
 const overrides = ["OPENCODE_DB", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG", "OPENCODE_TEST_HOME"]
 const reserved = new Set(["OPENCODE_PORTABLE_HOME", "OPENCODE_PORTABLE_ROOT", "LOCALAPPDATA", "OPENCODE_MOVE_REQUEST"])
-const managed = new Set([...Object.keys(folders), ...overrides])
+const managed = new Set([...Object.keys(folders), ...Object.keys(caches), ...overrides])
 
 // Both the spawning CLI and the background server merge service.json's env.
 export function serviceEnv(env: Record<string, string>, root: string | undefined) {
@@ -29,7 +49,7 @@ export function serviceEnv(env: Record<string, string>, root: string | undefined
 }
 
 // Do not make a previously selected database or configuration silently disappear after upgrading.
-function checkOverrides(env: NodeJS.ProcessEnv, root: string) {
+export function checkOverrides(env: NodeJS.ProcessEnv, root: string) {
   const data = path.join(root, "share", "opencode")
   const config = path.join(root, "config", "opencode")
   for (const [name, value] of Object.entries(env)) {
@@ -49,13 +69,13 @@ function checkOverrides(env: NodeJS.ProcessEnv, root: string) {
   }
 }
 
-function exists(file: string) {
+export function exists(file: string) {
   const stat = fs.lstatSync(file, { throwIfNoEntry: false })
   if (stat?.isSymbolicLink()) throw new Error(`Linked storage path: ${file}`)
   return !!stat
 }
 
-function directory(file: string, create: boolean) {
+export function directory(file: string, create: boolean) {
   if (
     !path.isAbsolute(file) ||
     file.split(/[\\/]/).includes("..") ||
@@ -69,13 +89,13 @@ function directory(file: string, create: boolean) {
   }
 }
 
-function lock(root: string, handles: number[]) {
+function lock(root: string, handles: number[], existing = false) {
   const file = path.join(root, "use.lock")
   // Numeric descriptors stay open until process termination. The Windows migration helper opens
   // this same file with share_mode(0), excluding all live CLI/sidecar handles in either order.
   try {
     exists(file)
-    handles.push(fs.openSync(file, "a+"))
+    handles.push(fs.openSync(file, existing ? "r+" : "a+"))
   } catch (cause) {
     throw new Error("Cannot lock storage. Wait for data migration to finish or check write access.", { cause })
   }
@@ -94,20 +114,65 @@ function target(file: string) {
     typeof value.id !== "string" ||
     !/^[0-9a-f]{32}$/.test(value.id)
   ) {
-    throw new Error("Invalid storage location.json")
+    throw new Error(`Invalid storage ${path.basename(file)}`)
   }
   return { root: value.root, id: value.id }
+}
+
+export function separate(home: string, root: string) {
+  for (const relative of [path.relative(home, root), path.relative(root, home)]) {
+    if (!path.isAbsolute(relative) && !relative.startsWith(".." + path.sep)) {
+      throw new Error("Storage cannot overlap its control directory")
+    }
+  }
+}
+
+function pending(home: string) {
+  if (exists(path.join(home, "migration.pending"))) {
+    throw new Error("Storage migration is pending. Open Desktop to recover before starting the CLI.")
+  }
+}
+
+// A standalone ZIP may follow one fixed Desktop bootstrap. Never cache the active drive:
+// Desktop can relocate it between runs. Authenticate the association before resolving its pointer.
+export function desktop(home: string, env: NodeJS.ProcessEnv, handles: number[], expected?: string) {
+  directory(home, false)
+  // Desktop creates this lock before profile.id. A mistyped link must not create files in an unrelated folder.
+  lock(home, handles, true)
+  pending(home)
+  if (exists(path.join(home, "desktop.json")) || exists(path.join(home, ".opencode-id"))) {
+    throw new Error("Select the original Desktop control directory, not another link or its data root.")
+  }
+  const file = path.join(home, "profile.id")
+  const id = exists(file) && fs.readFileSync(file, "utf8").trim()
+  if (!id || !/^[0-9a-f]{32}$/.test(id) || (expected && id !== expected)) {
+    throw new Error("Desktop profile identity missing or changed. Start the original Desktop first.")
+  }
+  activate(home, env, handles, false, true)
+  return id
 }
 
 export function prepare(executable: string, env: NodeJS.ProcessEnv, handles: number[] = []) {
   const local = env.LOCALAPPDATA && path.join(env.LOCALAPPDATA, "OpenCode-Sapphire")
   const dir = path.dirname(executable)
   const zip = path.join(dir, "data")
-  const home = env.OPENCODE_PORTABLE_HOME ?? (exists(zip) || exists(path.join(dir, "opencode-portable")) ? zip : local)
-  if (!home) throw new Error("Cannot determine storage control directory")
-  const installed = !!local && path.relative(local, home) === ""
-  directory(home, installed)
-  lock(home, handles)
+  const control =
+    env.OPENCODE_PORTABLE_HOME ?? (exists(zip) || exists(path.join(dir, "opencode-portable")) ? zip : local)
+  if (!control) throw new Error("Cannot determine storage control directory")
+  const installed = !!local && path.relative(local, control) === ""
+  directory(control, installed)
+  lock(control, handles)
+  pending(control)
+  const file = path.join(control, "desktop.json")
+  if (!exists(file)) return activate(control, env, handles, installed)
+  const link = target(file)
+  separate(control, link.root)
+  desktop(link.root, env, handles, link.id)
+  // Detached children must also lock this ZIP before following its association.
+  env.OPENCODE_PORTABLE_HOME = control
+}
+
+function activate(home: string, env: NodeJS.ProcessEnv, handles: number[], installed: boolean, linked = false) {
   const pointer = path.join(home, "location.json")
   const location = exists(pointer) ? target(pointer) : undefined
   if (!location && (exists(path.join(home, "location.required")) || exists(path.join(home, ".opencode-id")))) {
@@ -120,21 +185,25 @@ export function prepare(executable: string, env: NodeJS.ProcessEnv, handles: num
   const root = location?.root ?? home
   if (location) {
     directory(root, false)
-    for (const relative of [path.relative(home, root), path.relative(root, home)]) {
-      if (!path.isAbsolute(relative) && !relative.startsWith(".." + path.sep)) {
-        throw new Error("Storage cannot overlap its control directory")
-      }
-    }
+    separate(home, root)
     lock(root, handles)
     const marker = path.join(root, ".opencode-id")
     if (!exists(marker) || fs.readFileSync(marker, "utf8").trim() !== location.id) {
       throw new Error("Storage identity mismatch. Reconnect the original drive.")
     }
   }
+  for (const [required, file] of databases) {
+    if (!exists(path.join(root, required))) continue
+    const db = path.join(root, file)
+    const stat = fs.lstatSync(db, { throwIfNoEntry: false })
+    if (!stat?.isFile() || stat.size < 100)
+      throw new Error("Missing storage database. Restore the original data first.")
+    directory(path.dirname(db), false)
+  }
   checkOverrides(env, root)
   for (const name of new Set(Object.values(folders))) {
     const dir = path.join(root, name)
-    directory(dir, !location)
+    directory(dir, !location && !linked)
     const probe = path.join(dir, `.write-${randomUUID()}`)
     fs.writeFileSync(probe, "1", { flag: "wx" })
     fs.unlinkSync(probe)
@@ -147,4 +216,5 @@ export function prepare(executable: string, env: NodeJS.ProcessEnv, handles: num
   env.OPENCODE_PORTABLE_HOME = home
   env.OPENCODE_PORTABLE_ROOT = root
   for (const [key, name] of Object.entries(folders)) env[key] = path.join(root, name)
+  for (const [key, name] of Object.entries(caches)) env[key] = path.join(root, "cache", "opencode", name)
 }

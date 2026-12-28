@@ -67,8 +67,10 @@
 
 - 从本次源码读取 Bun、Node 和 Rust 工具链。以 dev 的锁为起点用 Bun 重算，保留 Core 的 `sm-crypto`、`jsbn`，做冻结安装。Cargo 命令仅在 `packages/desktop` 运行。打包副本用 `apps/desktop/scripts/set-crate-version.sh` 注入发布版本，不提交临时 Cargo 版本变更。
 - 完整 CLI 先构建同版 Rune Web，本地 `--skip-web-ui` 产物须标明不含 Web。每个目标独立输出，核对实际嵌入的 OpenTUI、PTY、FFF、Iroh、watcher 和 ripgrep。打包用 `OPENCODE_RUNE_CLI_BIN` 显式注入，比较独立包、随包 CLI、启动后暂存副本的 SHA-256。缺少 sidecar 时不回退到 PATH 或另一个发行版。
-- Windows 两种 ZIP 均以程序旁的 `data/` 为固定引导目录。旧包仅有该目录也兼容，有 `opencode-portable` 却丢失目录时拒绝启动。安装版在 `%LOCALAPPDATA%/OpenCode-Sapphire` 引导，迁移前沿用原位置。独立 CLI 在分开的目录解压时可将 `OPENCODE_PORTABLE_HOME` 指向桌面原始引导目录。共用时务必指向引导目录，不能直接指向新数据树。
-- Windows「设置 → 偏好设置 → 数据存放位置」显示、打开当前路径。选择本地父目录后在其中新建 `OpenCodeData`。完成退出、停服、实例锁及数据库占用检查后，先复制到目标盘临时目录，校验源文件清单、目标摘要和副本 SQLite/WAL，最后替换引导目录的 `location.json`。保留原数据。现有目标、重解析点、已有外部库或配置冲突、磁盘缺失、标识不匹配均应阻止相应操作。
+- Windows 两种 ZIP 均以程序旁的 `data/` 为固定引导目录。旧包仅有该目录也兼容，有 `opencode-portable` 却丢失目录时拒绝启动。安装版在 `%LOCALAPPDATA%/OpenCode-Sapphire` 引导，迁移前沿用原位置。全新桌面 ZIP 在暂存后台前选择存放位置，已有配置不弹首启选择。独立 ZIP 可在首次使用前运行 `storage init`，用 `storage link` 关联桌面固定引导目录及其 `profile.id`，用 `storage unlink` 恢复原独立配置。保留 `OPENCODE_PORTABLE_HOME` 临时指定方式。共用时务必指向引导目录，不能直接指向新数据树。
+- Windows「设置 → 偏好设置 → 数据存放位置」显示、打开当前路径。选择本地父目录后在其中新建 `OpenCodeData`。登录前无法进入设置时，已有桌面配置可用 `opencode-desktop.exe --move-data` 选择目录并确认。完成退出、停服、实例锁及数据库占用检查后，先复制到目标盘临时目录，校验源文件清单、目标摘要和副本 SQLite/WAL，最后替换引导目录的 `location.json`。保留原数据。现有目标、重解析点、已有外部库或配置冲突、磁盘缺失、标识不匹配均应阻止相应操作。
+- 迁移检查目标固定盘、用户可用空间与权限，私有副本逐文件核对摘要，双库按 WAL、完整性、外键和附件引用校验。保留所有原始文件，已有 Git 工作树在原址。中断后桌面在独占锁内检查 `migration.pending` 和指针，CLI 等待桌面恢复。切换后已知的数据库缺失应拒绝启动。历史路径表只在受管本机范围内生效，项目源码、远端路径与会话原文不变。
+- Windows 便携服务按注册文件持有独占锁，用自动分配的回环端口，保留显式端口设置。桌面只向注册文件与当前连接一致的本机后台提交公司密码。数据盘迁移沿用同一引导目录的系统凭据，凭据内容不得进入迁移清单或日志。按 `smoke.py` 核对首次取消、默认端口冲突、并发后台、迁移后登录状态和损坏 WAL。
 - 数据根内 `desktop` 存放 Rune 数据，`share/config/cache/state` 下的 `opencode` 存放 CLI 数据、配置、缓存和注册，`tmp` 用于临时文件。不得搬运整个用户目录或系统凭据。第三方工具、Windows、共享浏览器和用户项目仍可自行选址。升级前按 [便携说明](pack/windows.txt) 停止旧服务，备份引导目录和活动数据树，保留 Windows Git 长路径及 CLI 指纹隔离。
 - Linux 桌面构建的 glibc 上限为 2.31。2.6.3 的 x64 GNU CLI 内嵌 Iroh 需要 2.34，FFF 需要 2.30，PTY 需要 2.29。Iroh 在远程机器功能中按需加载。不得据主程序的 ELF 版本断定所有功能兼容 2.31。需在最低目标发行版验证基本功能、可选模块失败时的行为及较新系统上的远程功能。
 

@@ -2,6 +2,7 @@ import path from "path"
 import { existsSync, mkdirSync, renameSync, utimesSync, writeFileSync } from "node:fs"
 import { readdir, rm, stat } from "node:fs/promises"
 import { pathToFileURL } from "node:url"
+import { Relocations } from "@opencode/util/relocations"
 import { measureEditText, type WidthMethod } from "@opentui/core"
 import { onMount, useContext } from "solid-js"
 import { createStore, produce, unwrap } from "solid-js/store"
@@ -238,13 +239,13 @@ export async function prunePromptMedia(state: string) {
 
 export const MAX_HISTORY_ENTRIES = 50
 
-export function parsePromptHistory(text: string) {
+export function parsePromptHistory(text: string, relocate?: (path: string) => string) {
   return text
     .split("\n")
     .filter(Boolean)
     .map((line) => {
       try {
-        return parsePromptInfo(JSON.parse(line))
+        return parsePromptInfo(JSON.parse(line), relocate)
       } catch {
         return undefined
       }
@@ -258,7 +259,7 @@ export function isDuplicateEntry(previous: PromptInfo | undefined, next: PromptI
   return JSON.stringify(previous) === JSON.stringify(next)
 }
 
-export function parsePromptInfo(value: unknown): PromptInfo | undefined {
+export function parsePromptInfo(value: unknown, relocate?: (path: string) => string): PromptInfo | undefined {
   if (!value || typeof value !== "object") return
   const input = value as Record<string, unknown>
   if (typeof input.text !== "string" || !Array.isArray(input.pasted)) return
@@ -267,7 +268,12 @@ export function parsePromptInfo(value: unknown): PromptInfo | undefined {
   // from, unknown for an entry written before that was recorded.
   return {
     ...prompt,
-    files: prompt.files?.map((file) => (isServerFile(file) ? { ...file, server: file.server ?? "" } : file)),
+    files: prompt.files?.map((file) => {
+      if (isServerFile(file)) return { ...file, server: file.server ?? "" }
+      if (!file.path || !file.uri.startsWith("file:") || !relocate) return file
+      const target = relocate(file.path)
+      return target === file.path ? file : { ...file, path: target, uri: pathToFileURL(target).href }
+    }),
   }
 }
 
@@ -279,7 +285,10 @@ const { use: useHistoryEntries, provider: PromptHistoryProvider } = createSimple
     const historyPath = path.join(paths.state, "prompt-history.jsonl")
     const loaded = Promise.withResolvers<void>()
     onMount(async () => {
-      const lines = parsePromptHistory(await readText(historyPath).catch(() => ""))
+      const lines = parsePromptHistory(
+        await readText(historyPath).catch(() => ""),
+        Relocations.read(paths.state)?.resolve,
+      )
       setStore("history", lines)
 
       // Rewrite valid retained entries to self-heal corruption and enforce the limit.

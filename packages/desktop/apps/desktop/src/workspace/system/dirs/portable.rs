@@ -10,11 +10,13 @@ use std::sync::OnceLock;
 use opencode_storage::native::relocate::{self, Location};
 use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_ICONINFORMATION, MessageBoxW};
 
+mod first_run;
 mod migration;
 pub(crate) use migration::{start_data_migration, validate_data_location};
 
 struct Profile {
     home: PathBuf,
+    id: Option<String>,
     location: Option<Location>,
     pinned: Option<&'static str>,
     // Live from before path resolution until process exit, even during a slow final DB flush.
@@ -22,6 +24,12 @@ struct Profile {
 }
 
 static PROFILE: OnceLock<Profile> = OnceLock::new();
+
+pub(crate) fn credential_profile() -> Option<(String, PathBuf, &'static str)> {
+    let profile = PROFILE.get()?;
+    let generation = profile.location.as_ref().map_or("default", |loc| loc.id.as_str());
+    Some((format!("sidecar:{}:{:?}", profile.id.as_ref()?, profile.home), profile.home.join("credential.upgrade"), generation))
+}
 
 pub(crate) fn legacy_storage() -> bool {
     PROFILE.get().is_none_or(|p| p.root().is_none())
@@ -159,7 +167,21 @@ impl Profile {
 
     fn open() -> io::Result<Self> {
         let home = control()?;
+        migration::recover(&home)?;
+        first_run::prepare(&home)?;
         let mut handles = vec![lock(&home, "desktop.lock", false)?, lock(&home, "use.lock", false)?];
+        if home.join(relocate::PENDING).try_exists()? || home.join("desktop.json").try_exists()? {
+            return Err(io::Error::other("请恢复原始桌面引导目录后重新启动。"));
+        }
+        let file = home.join("profile.id");
+        let id = if file.try_exists()? {
+            relocate::plain(&file)?;
+            let id = fs::read_to_string(file)?;
+            if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+                return Err(io::Error::other("桌面配置标识无效，请恢复原始引导目录。"));
+            }
+            Some(id)
+        } else { None };
         let location = relocate::location(&home)?;
         if let Some(target) = &location {
             local(&target.root)?;
@@ -172,7 +194,7 @@ impl Profile {
         }
         let pinned = ["OPENCODE_DB", "OPENCODE_CONFIG_DIR"].into_iter()
             .find(|key| env::var_os(key).is_some_and(|path| Path::new(&path).is_absolute() && Path::new(&path).exists()));
-        Ok(Self { home, location, pinned, _handles: handles })
+        Ok(Self { home, id, location, pinned, _handles: handles })
     }
 
     fn prepare(&self) -> io::Result<()> {
@@ -186,6 +208,10 @@ impl Profile {
             return Ok(());
         };
         check_saved(&root.join("share/opencode"), &root.join("config/opencode"), false, false)?;
+        if self.location.is_none() {
+            relocate::verify_databases(root)?;
+        }
+        crate::tabs::relocated::initialize(root)?;
         for folder in relocate::FOLDERS {
             let dir = root.join(folder);
             if self.location.is_none() && !dir.try_exists()? {
@@ -205,6 +231,8 @@ impl Profile {
                 ("RUNE_DIRS_ROOT", "desktop"), ("XDG_STATE_HOME", "state"),
                 ("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "share"),
                 ("XDG_CACHE_HOME", "cache"), ("TEMP", "tmp"), ("TMP", "tmp"), ("TMPDIR", "tmp"),
+                ("BUN_TMPDIR", "tmp"), ("BUN_INSTALL_CACHE_DIR", "cache/opencode/bun"),
+                ("NPM_CONFIG_CACHE", "cache/opencode/npm-cache"),
             ] {
                 env::set_var(key, root.join(folder));
             }
@@ -224,7 +252,13 @@ fn notice(message: &str, failure: bool) {
 pub(crate) fn prepare_portable() {
     migration::run_if_requested();
     match Profile::open().and_then(|profile| profile.prepare().map(|()| profile)) {
-        Ok(profile) => { PROFILE.set(profile).ok(); }
+        Ok(profile) => {
+            PROFILE.set(profile).ok();
+            if let Err(error) = first_run::move_before_launch() {
+                notice(&format!("迁移未启动，原数据位置未变。\n{error}"), true);
+                std::process::exit(1);
+            }
+        }
         Err(error) => {
             notice(&format!("数据目录不可用，已停止启动。请检查原磁盘、存放位置和写入权限。\n{error}"), true);
             std::process::exit(1);

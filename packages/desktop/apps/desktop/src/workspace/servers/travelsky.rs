@@ -18,6 +18,7 @@ use crate::palette::{Pal, kit};
 
 pub(crate) static GATE: opencode_kernel::Slot<Gate> = opencode_kernel::Slot::new();
 
+const MAX_RETRIES: u8 = 5;
 const STATUS: &str = "/api/experimental/travelsky/status";
 const LOGIN: &str = "/api/experimental/travelsky/login";
 const LOGOUT: &str = "/api/experimental/travelsky/logout";
@@ -25,6 +26,8 @@ const LOGOUT: &str = "/api/experimental/travelsky/logout";
 pub(crate) struct Gate {
     server: Option<Server>,
     epoch: u64,
+    failures: u8,
+    restore_allowed: bool,
     state: State,
     username: TextEdit,
     password: SecretInput,
@@ -36,6 +39,8 @@ impl Default for Gate {
         Self {
             server: None,
             epoch: 0,
+            failures: 0,
+            restore_allowed: true,
             state: State::Initial,
             username: TextEdit::default(),
             password: SecretInput::empty(),
@@ -130,6 +135,11 @@ pub(crate) fn logout(s: &mut App, tx: &mut Tx) {
 }
 
 fn retry(s: &mut App, tx: &mut Tx) {
+    s.kernel.slots.get_mut(&GATE).failures = 0;
+    reconnect(s, tx);
+}
+
+fn reconnect(s: &mut App, tx: &mut Tx) {
     if runtime::active(s).is_sidecar() && super::has_local_server_slot() {
         Server::wake_reconnects();
         super::health::nudge(s, &opencode_kit::servers::ServerKey::sidecar(), tx);
@@ -161,10 +171,74 @@ fn diagnostic(error: WireKind) -> String {
     }
 }
 
+fn registered(server: &Server) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    { super::sidecar::admission::registered_local(server) }
+    #[cfg(target_arch = "wasm32")]
+    { let _ = server; false }
+}
+
+fn credential_name(identity: &str) -> String {
+    let digest = rune_sha::hex_lower(&Sha256::digest(identity.as_bytes()));
+    format!("opencode.travelsky.{digest}")
+}
+
+// Keep the OS credential scoped to the bootstrap across drive changes. Import only a
+// previous key derived from this installation, never a key named by a relocation file.
+fn credential(store: &rune::credentials::Credentials, forget: bool) -> (String, bool) {
+    let old = credential_name(&format!("sidecar:{:?}", std::env::var_os("XDG_DATA_HOME")));
+    #[cfg(windows)]
+    if let Some((identity, upgrade, generation)) = crate::dirs::credential_profile() {
+        let key = credential_name(&identity);
+        if forget { return (key, cancel_upgrade(store)); }
+        if upgrade.is_file() {
+            // After an interrupted keyring upgrade, never derive a legacy key from a different drive.
+            if std::fs::read_to_string(&upgrade).ok().as_deref() != Some(generation) {
+                return (key, true);
+            }
+            let migrate = || -> Option<()> {
+                if let Some(saved) = store.read(&old).ok()? {
+                    if store.read(&key).ok()?.is_none() {
+                        store.write(&key, saved.account(), saved.secret()).ok()?;
+                    }
+                    let copy = store.read(&key).ok()??;
+                    if copy.account() != saved.account() || copy.secret() != saved.secret() { return None; }
+                    store.delete(&old).ok()?;
+                }
+                std::fs::remove_file(upgrade).ok()
+            };
+            let warning = migrate().is_none();
+            return (key, warning);
+        }
+        return (key, false);
+    }
+    let _ = (store, forget);
+    (old, false)
+}
+
+// An explicit login choice supersedes a pending upgrade, even if the keyring was
+// offline. Retire the marker first so an old password cannot be imported later.
+#[cfg(windows)]
+fn cancel_upgrade(store: &rune::credentials::Credentials) -> bool {
+    let Some((_, file, generation)) = crate::dirs::credential_profile() else { return false };
+    if !file.is_file() { return false; }
+    let same = std::fs::read_to_string(&file).ok().as_deref() == Some(generation);
+    let failed = std::fs::remove_file(file).is_err();
+    let old = credential_name(&format!("sidecar:{:?}", std::env::var_os("XDG_DATA_HOME")));
+    (same && store.delete(&old).is_err()) || failed
+}
+
+/// The recovery entry point can run before the first login screen after an upgrade.
+/// Re-key a legacy entry locally while the previous data root is still selected.
+#[cfg(windows)]
+pub(crate) fn prepare_credential_move() -> bool {
+    !credential(&rune::credentials::Credentials::system(), false).1
+}
+
 fn run(s: &mut App, event: Event, tx: &mut Tx) {
     let Some(server) = s.live_server_cloned() else { return };
-    let local = server.is_local() && server.auth_header().is_some() && !cfg!(target_arch = "wasm32");
     let managed = runtime::active(s).is_sidecar() && super::has_local_server_slot();
+    let local = managed && server.is_local() && server.auth_header().is_some();
     let gate = s.kernel.slots.get_mut(&GATE);
     let submit = matches!(event, Event::Submit);
     let logout = matches!(event, Event::SignOut);
@@ -178,25 +252,28 @@ fn run(s: &mut App, event: Event, tx: &mut Tx) {
         (gate.username.text.trim().to_owned(), password)
     });
     gate.password.clear_and_hide();
+    if logout || submit {
+        gate.restore_allowed = false;
+    }
+    let restore_allowed = gate.restore_allowed;
     let remember = gate.remember;
     let deliver = s.deliverer();
     let store = rune::credentials::Credentials::system();
     crate::plugin_host::tasks::run_foreground_async(async move {
-        // Managed service ports rotate. Isolate portable data roots and explicit servers.
-        let identity = if managed {
-            format!("sidecar:{:?}", std::env::var_os("XDG_DATA_HOME"))
+        let trusted = local && registered(&server);
+        let (service, mut warning) = if trusted || (logout && managed) {
+            credential(&store, logout)
         } else {
-            server.base.clone()
+            (String::new(), false)
         };
-        let digest = rune_sha::hex_lower(&Sha256::digest(identity.as_bytes()));
-        let service = format!("opencode.travelsky.{digest}");
-        let mut warning = false;
+        if logout && managed {
+            warning |= store.delete(&service).is_err();
+        }
         let next = if managed && !local {
             State::Offline("LOCAL-AUTH-MISSING".into())
+        } else if managed && !trusted {
+            State::Offline("LOCAL-REGISTRATION-CHANGED".into())
         } else if logout {
-            if local {
-                warning = store.delete(&service).is_err();
-            }
             match server.write("POST", LOGOUT, None).await {
                 Ok(reply) if flags(&reply) == Some((true, false)) => {
                     if local {
@@ -211,7 +288,9 @@ fn run(s: &mut App, event: Event, tx: &mut Tx) {
         } else if let Some((username, password)) = input {
             let result = login(&server, &username, &password.0).await;
             if matches!(result, State::Ready) {
-                warning = if remember {
+                #[cfg(windows)]
+                { warning |= cancel_upgrade(&store); }
+                warning |= if remember {
                     store.write(&service, &username, password.0.as_bytes()).is_err()
                 } else {
                     store.delete(&service).is_err()
@@ -219,12 +298,16 @@ fn run(s: &mut App, event: Event, tx: &mut Tx) {
             }
             result
         } else {
+            // The gate owns the retry budget, including 503 responses. Do not nest a second
+            // retry loop while the registered endpoint may already have changed.
             match server.get_within(STATUS, Duration::from_secs(15)).await {
                 Ok(reply) if flags(&reply) == Some((false, false)) => State::Disabled,
                 Ok(reply) if flags(&reply) == Some((true, true)) => State::Ready,
                 Ok(reply) if flags(&reply) == Some((true, false)) => {
                     if !local {
                         State::Remote
+                    } else if !restore_allowed {
+                        State::Form(None)
                     } else {
                         restore(&server, &store, &service).await
                     }
@@ -249,9 +332,19 @@ fn run(s: &mut App, event: Event, tx: &mut Tx) {
             }
             tx.instant();
             let epoch = gate.epoch;
+            if submit && matches!(gate.state, State::Ready) {
+                gate.restore_allowed = remember;
+            }
+            if !matches!(gate.state, State::Offline(_)) {
+                gate.failures = 0;
+            }
             let interval = match gate.state {
                 State::Ready => Some(60),
-                State::Offline(_) | State::Restoring | State::Remote => Some(4),
+                State::Offline(_) => {
+                    gate.failures = gate.failures.saturating_add(1);
+                    (gate.failures <= MAX_RETRIES).then(|| 1_u64 << (gate.failures - 1))
+                }
+                State::Restoring | State::Remote => Some(4),
                 _ => None,
             };
             if warning && matches!(gate.state, State::Form(_)) {
@@ -263,7 +356,11 @@ fn run(s: &mut App, event: Event, tx: &mut Tx) {
                 let deliver = s.deliverer();
                 let _ = rune::task::spawn_after("travelsky-status", Duration::from_secs(seconds), move || {
                     deliver(Box::new(move |s: &mut App, tx: &mut Tx| {
-                        if s.kernel.slots.untracked(&GATE).epoch == epoch {
+                        let gate = s.kernel.slots.untracked(&GATE);
+                        if gate.epoch != epoch { return; }
+                        if matches!(gate.state, State::Offline(_)) {
+                            reconnect(s, tx);
+                        } else {
                             run(s, Event::Check, tx);
                         }
                     }) as Apply);
@@ -301,6 +398,9 @@ async fn restore(server: &Server, store: &rune::credentials::Credentials, servic
 }
 
 async fn login(server: &Server, username: &str, password: &str) -> State {
+    if !registered(server) {
+        return State::Offline("LOCAL-REGISTRATION-CHANGED".into());
+    }
     let input = json!({ "username": username, "password": password });
     match server.write("POST", LOGIN, Some(input)).await {
         Ok(reply) if flags(&reply) == Some((true, true)) => State::Ready,
@@ -393,12 +493,32 @@ pub(crate) fn view(s: &App, p: &Pal) -> El {
             } else {
                 "远程"
             };
+            #[cfg(not(target_arch = "wasm32"))]
+            let code: &str = if code.starts_with("LOCAL-") {
+                super::sidecar::admission::failure().unwrap_or(code.as_str())
+            } else {
+                code.as_str()
+            };
+            let action = if gate.failures > MAX_RETRIES {
+                "自动重试已暂停。"
+            } else {
+                "正在重新连接…"
+            };
+            let hint = match &code[..] {
+                "LOCAL-CLI-MISSING" | "LOCAL-VERSION-MISMATCH" => "请完整解压同一版本的程序、DLL 和 opencode-cli.exe。",
+                "LOCAL-CLI-STAGING" | "LOCAL-STORAGE" => "请检查数据盘是否已连接、可写并有足够空间。",
+                "LOCAL-PORT" => "请检查手动设置的后台服务端口是否被占用。",
+                "LOCAL-STOP-FAILED" => "请先退出旧版 OpenCode 和 CLI。",
+                "LOCAL-AUTH-MISSING" | "LOCAL-REGISTRATION-CHANGED" | "STATUS-HTTP-401" => "正在等待本机后台完成认证。可退出旧版后重试。",
+                _ => "未能读取登录状态，请检查 OpenCode 服务后重试。",
+            };
             panel = panel
                 .child(
-                    text(format!("{target} OpenCode 服务检查失败，正在重试…"))
+                    text(format!("{target} OpenCode 服务检查失败。{action}"))
                         .color(p.muted)
                         .wrap(),
                 )
+                .child(text(hint).color(p.muted).wrap())
                 .child(text(format!("诊断码 {code}")).color(p.muted).wrap())
                 .child(
                     crate::widgets::button("重试", ButtonVariant::Neutral)

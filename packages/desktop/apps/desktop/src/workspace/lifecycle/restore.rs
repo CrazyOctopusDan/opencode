@@ -383,6 +383,21 @@ impl RestoreHost for App {
     fn take_attach_paths(&mut self) -> Vec<PathAttachment> { if rune::Tracked::untracked(self.composer_ext.attach.queue_tracked()).paths.is_empty() { return Vec::new(); } std::mem::take(&mut self.composer_ext.attach.paths) }
     fn take_attach_context(&mut self) -> Vec<ContextFile> { if rune::Tracked::untracked(self.composer_ext.attach.queue_tracked()).context.is_empty() { return Vec::new(); } std::mem::take(&mut self.composer_ext.attach.context) }
     fn set_attach_files(&mut self, files: Vec<Attachment>) { if !files.is_empty() || !rune::Tracked::untracked(self.composer_ext.attach.queue_tracked()).files.is_empty() { self.composer_ext.attach.files = files; } }
+    #[cfg(windows)]
+    fn relocate_draft_paths(&self, key: &TabKey, paths: &mut [PathAttachment]) {
+        let server = match key {
+            TabKey::Session { server, .. } => server,
+            TabKey::Draft(id) => {
+                let Some(tab) = self.tabs.iter().find(|t| t.is_draft() && t.id == *id) else { return };
+                &tab.server
+            }
+        };
+        for item in paths {
+            if let Some(path) = crate::tabs::relocated::path(server, &item.path) {
+                item.path = path;
+            }
+        }
+    }
     fn set_attach_paths(&mut self, paths: Vec<PathAttachment>) { if !paths.is_empty() || !rune::Tracked::untracked(self.composer_ext.attach.queue_tracked()).paths.is_empty() { self.composer_ext.attach.paths = paths; } }
     fn set_attach_context(&mut self, context: Vec<ContextFile>) { if !context.is_empty() || !rune::Tracked::untracked(self.composer_ext.attach.queue_tracked()).context.is_empty() { self.composer_ext.attach.context = context; } }
 

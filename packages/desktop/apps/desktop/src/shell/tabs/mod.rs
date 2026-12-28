@@ -15,6 +15,8 @@ pub mod hints;
 pub(crate) mod navigation;
 pub mod pins;
 pub mod recently_closed;
+#[cfg(windows)]
+pub(crate) mod relocated;
 pub mod sections;
 pub mod snooze;
 pub mod strip_motion;
@@ -225,7 +227,7 @@ impl Tab {
 
     pub fn from_doc(tab: &doc::Tab, info: Option<&doc::TabInfo>) -> Tab {
         let field = |f: fn(&doc::TabInfo) -> &Option<String>| info.and_then(|i| f(i).clone()).unwrap_or_default();
-        match tab {
+        let restored = match tab {
             doc::Tab::Session(t) => Tab::session_on(t.session_id.clone(), t.server.clone(), field(|i| &i.title), field(|i| &i.directory)),
             doc::Tab::Draft(d) => {
                 let cached_uid = compute_uid(TabKind::Draft, &d.server, &d.draft_id);
@@ -236,7 +238,14 @@ impl Tab {
                     cached_uid,
                 }
             }
+        };
+        #[cfg(windows)]
+        if opencode_kit::path::is_scratch(&restored.directory)
+            && let Some(directory) = relocated::path(&restored.server, &restored.directory)
+        {
+            return Tab { directory, ..restored };
         }
+        restored
     }
 }
 

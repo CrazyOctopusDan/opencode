@@ -11,6 +11,7 @@
 #![deny(unsafe_code)]
 
 mod cli;
+pub(crate) mod admission;
 pub mod host;
 mod probe;
 mod process;
@@ -530,6 +531,7 @@ fn dispatch_with(m: &Manager, event: Event, meta: DispatchMeta) {
         let mut notice_gen = None;
         let observed = match meta {
             DispatchMeta::Connected(connected) => {
+                admission::connected();
                 if inner.state.data() == Some(&connected.http) {
                     connected.adopted.map(|adopted| (adopted, connected.bundled_version))
                 } else {
@@ -613,7 +615,7 @@ fn spawn_connect(attempt: Attempt, mode: ConnectMode, policy: VersionPolicy, can
             }
             Err(error) => {
                 if !cancel.load(Ordering::Acquire) && !m.disposed.load(Ordering::Acquire) {
-                    eprintln!("opencode-rune: local background service failed: {error}");
+                    admission::failed(&error);
                     let meta = if policy == VersionPolicy::RequireBundled {
                         DispatchMeta::RestartFailed(version_notice::classify_restart_error(&error))
                     } else {
@@ -642,7 +644,7 @@ fn spawn_verify(attempt: Attempt, cancel: Arc<AtomicBool>) {
             }
             Err(error) => {
                 if !cancel.load(Ordering::Acquire) && !m.disposed.load(Ordering::Acquire) {
-                    eprintln!("opencode-rune: local background service verification failed: {error}");
+                    admission::failed(&error);
                     dispatch(m, Event::VerifyFailed { attempt, error });
                 }
             }

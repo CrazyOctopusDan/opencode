@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test"
 import fs from "node:fs"
 import path from "node:path"
-import { prepare, serviceEnv } from "../src/portable"
+import { prepare, protectDatabases, serviceEnv } from "../src/portable"
+import { configure } from "../src/portable-command"
+import { exclusive } from "../src/portable-lock"
 import { tmpdir } from "./fixture/tmpdir"
 
 const id = "0123456789abcdef0123456789abcdef"
@@ -14,6 +16,7 @@ async function storage() {
   const locks: number[] = []
   const env: NodeJS.ProcessEnv = { LOCALAPPDATA: dir, XDG_CONFIG_HOME: "old", OPENCODE_DB: "unwritten.db" }
   const run = () => prepare(path.join(dir, "opencode.exe"), env, locks)
+  const command = (...args: string[]) => configure(path.join(dir, "opencode.exe"), env, args)
   const point = (target = root) =>
     fs.writeFileSync(path.join(home, "location.json"), JSON.stringify({ version: 1, root: target, id }))
   return {
@@ -23,6 +26,12 @@ async function storage() {
     env,
     locks,
     run,
+    command,
+    zip() {
+      fs.mkdirSync(home)
+      fs.writeFileSync(path.join(dir, "opencode-portable"), "")
+      fs.writeFileSync(path.join(home, "README.txt"), "")
+    },
     point,
     moved() {
       fs.mkdirSync(home)
@@ -56,6 +65,9 @@ test("the standalone ZIP roots all managed folders beside the executable", async
     TEMP: path.join(store.home, "tmp"),
     TMP: path.join(store.home, "tmp"),
     TMPDIR: path.join(store.home, "tmp"),
+    BUN_TMPDIR: path.join(store.home, "tmp"),
+    BUN_INSTALL_CACHE_DIR: path.join(store.home, "cache", "opencode", "bun"),
+    NPM_CONFIG_CACHE: path.join(store.home, "cache", "opencode", "npm-cache"),
   })
   expect(store.env.OPENCODE_DB).toBeUndefined()
 })
@@ -151,6 +163,9 @@ test("saved service environment cannot redirect children using alternate casing"
   const env = {
     Xdg_state_home: "old",
     TEMP: "old",
+    Bun_Tmpdir: "old",
+    Npm_Config_Cache: "old",
+    bun_install_cache_dir: "old",
     xdg_data_home: "old",
     opencode_db: "old",
     OPENCODE_CONFIG_DIR: "old",
@@ -163,6 +178,9 @@ test("saved service environment cannot redirect children using alternate casing"
   expect(serviceEnv(env, store.root)).toEqual({ KEEP: "yes" })
   expect(serviceEnv(env, undefined)).toEqual({
     TEMP: "old",
+    Bun_Tmpdir: "old",
+    Npm_Config_Cache: "old",
+    bun_install_cache_dir: "old",
     xdg_data_home: "old",
     opencode_db: "old",
     OPENCODE_CONFIG_DIR: "old",
@@ -234,4 +252,185 @@ test.skipIf(process.platform !== "win32")("the CLI and exclusive migration handl
     expect(await child.exited).toBe(0)
   }
   moving.run()
+})
+
+test("storage init runs before first CLI use and never replaces previously used data", async () => {
+  await using store = await storage()
+  store.zip()
+  fs.mkdirSync(store.root)
+  const target = path.join(store.root, "OpenCodeData")
+  expect(() => store.command("init", path.join(store.home, "OpenCodeData"))).toThrow("overlap")
+  expect(() => store.command("init", store.root)).toThrow()
+  expect(() => store.command("init", target)).not.toThrow()
+  expect(fs.existsSync(path.join(store.home, "share"))).toBe(false)
+  expect(fs.existsSync(path.join(store.home, "location.required"))).toBe(true)
+  expect(() => store.command("init", path.join(store.dir, "OpenCodeData"))).toThrow("unused")
+  store.run()
+  expect(store.env.OPENCODE_PORTABLE_ROOT).toBe(target)
+  expect(store.env.BUN_TMPDIR).toBe(path.join(target, "tmp"))
+  expect(store.env.NPM_CONFIG_CACHE).toBe(path.join(target, "cache", "opencode", "npm-cache"))
+})
+
+test.skipIf(process.platform !== "win32")("new Windows storage permits only the current user and SYSTEM", async () => {
+  await using store = await storage()
+  store.zip()
+  const target = path.join(store.dir, "OpenCodeData")
+  store.command("init", target)
+  const script = `
+    $ErrorActionPreference = 'Stop'
+    $current = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $acl = Get-Acl -LiteralPath $env:TARGET
+    if (!$acl.AreAccessRulesProtected) { throw 'Root inherits parent ACL' }
+    foreach ($dir in $env:TARGET, (Join-Path $env:TARGET 'share')) {
+      $acl = Get-Acl -LiteralPath $dir
+      $rules = $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
+      if ($rules.Count -ne 2 -or $rules.IdentityReference.Value -notcontains $current -or
+          $rules.IdentityReference.Value -notcontains 'S-1-5-18') { throw 'Unexpected principals' }
+      foreach ($rule in $rules) {
+        if ($rule.AccessControlType -ne 'Allow' -or $rule.FileSystemRights -ne 'FullControl') { throw 'Unexpected permissions' }
+      }
+    }
+  `
+  const child = Bun.spawn(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], {
+    env: { ...process.env, TARGET: target },
+    stderr: "pipe",
+  })
+  expect(await new Response(child.stderr).text()).toBe("")
+  expect(await child.exited).toBe(0)
+})
+
+test("an explicit link follows the Desktop pointer and preserves unrelated local history on unlink", async () => {
+  await using cli = await storage()
+  await using app = await storage()
+  cli.zip()
+  const history = path.join(cli.home, "prior.db")
+  fs.writeFileSync(history, "original")
+  app.moved()
+  const identity = path.join(app.home, "profile.id")
+  expect(() => cli.command("link", app.dir)).toThrow("Cannot lock")
+  expect(fs.existsSync(path.join(app.dir, "use.lock"))).toBe(false)
+  fs.writeFileSync(path.join(app.home, "use.lock"), "")
+  fs.writeFileSync(path.join(app.root, "use.lock"), "")
+  expect(() => cli.command("link", app.root)).toThrow("control directory")
+  expect(() => cli.command("link", app.home)).toThrow("identity")
+  expect(() => cli.command("init", path.join(cli.dir, "OpenCodeData"))).toThrow("unused")
+  fs.writeFileSync(identity, id)
+  cli.command("link", app.home)
+  const open = () => {
+    const env = { ...cli.env }
+    prepare(path.join(cli.dir, "opencode.exe"), env, cli.locks)
+    return env
+  }
+  expect(open().OPENCODE_PORTABLE_ROOT).toBe(app.root)
+  expect(open().OPENCODE_PORTABLE_HOME).toBe(cli.home)
+  expect(fs.existsSync(path.join(cli.home, "location.required"))).toBe(true)
+  const moved = path.join(app.dir, "二次迁移 测试")
+  fs.mkdirSync(moved)
+  for (const name of ["share", "config", "tmp", "desktop", "state", "cache"]) fs.mkdirSync(path.join(moved, name))
+  fs.writeFileSync(path.join(moved, ".opencode-id"), id)
+  app.point(moved)
+  expect(open().OPENCODE_PORTABLE_ROOT).toBe(moved)
+  fs.writeFileSync(identity, "f".repeat(32))
+  expect(open).toThrow("identity")
+  fs.writeFileSync(identity, id)
+  fs.writeFileSync(path.join(app.home, "desktop.json"), "{}")
+  expect(open).toThrow("another link")
+  for (const fd of cli.locks.splice(0)) fs.closeSync(fd)
+  cli.command("unlink")
+  expect(open().OPENCODE_PORTABLE_ROOT).toBe(cli.home)
+  expect(fs.readFileSync(history, "utf8")).toBe("original")
+})
+
+test("an interrupted association restores an existing standalone pointer without the Desktop drive", async () => {
+  await using cli = await storage()
+  await using app = await storage()
+  cli.moved()
+  fs.writeFileSync(path.join(cli.dir, "opencode-portable"), "")
+  const pointer = path.join(cli.home, "location.json")
+  const original = fs.readFileSync(pointer, "utf8")
+  app.moved()
+  fs.writeFileSync(path.join(app.home, "use.lock"), "")
+  fs.writeFileSync(path.join(app.home, "profile.id"), id)
+  cli.command("link", app.home)
+  expect(fs.existsSync(pointer)).toBe(false)
+  expect(fs.existsSync(path.join(cli.home, "location.required"))).toBe(true)
+  fs.unlinkSync(path.join(cli.home, "desktop.json"))
+  expect(cli.run).toThrow("Missing storage")
+  for (const fd of cli.locks.splice(0)) fs.closeSync(fd)
+  cli.command("unlink")
+  expect(fs.readFileSync(pointer, "utf8")).toBe(original)
+  cli.run()
+  expect(cli.env.OPENCODE_PORTABLE_ROOT).toBe(cli.root)
+})
+
+test("a Desktop ZIP rejects standalone CLI profile changes before creating a lock", async () => {
+  await using cli = await storage()
+  cli.zip()
+  fs.writeFileSync(path.join(cli.dir, "opencode-desktop.exe"), "")
+  expect(() => cli.command("init", cli.root)).toThrow("standalone")
+  expect(() => cli.command("link", cli.root)).toThrow("standalone")
+  expect(() => cli.command("unlink")).toThrow("standalone")
+  expect(fs.readdirSync(cli.home)).toEqual(["README.txt"])
+})
+
+test("a pending migration or missing required server database never initializes a new profile", async () => {
+  await using store = await storage()
+  store.moved()
+  const marker = path.join(store.home, "migration.pending")
+  fs.writeFileSync(marker, "1")
+  expect(store.run).toThrow("migration is pending")
+  fs.unlinkSync(marker)
+  const db = path.join(store.root, "share", "opencode", "opencode.db")
+  fs.writeFileSync(path.join(store.root, ".opencode-db-required"), "1")
+  expect(store.run).toThrow("Missing storage database")
+  expect(fs.existsSync(db)).toBe(false)
+  fs.mkdirSync(path.dirname(db))
+  fs.writeFileSync(db, "")
+  expect(store.run).toThrow("Missing storage database")
+  fs.writeFileSync(db, "truncated")
+  expect(store.run).toThrow("Missing storage database")
+  fs.writeFileSync(db, Buffer.alloc(4096))
+  fs.writeFileSync(path.join(store.root, ".opencode-desktop-required"), "")
+  const desktop = path.join(store.root, "desktop", "data", "rune-opencode", "opencode.sqlite")
+  expect(store.run).toThrow("Missing storage database")
+  expect(fs.existsSync(desktop)).toBe(false)
+  fs.mkdirSync(path.dirname(desktop), { recursive: true })
+  fs.writeFileSync(desktop, Buffer.alloc(4096))
+  store.run()
+  expect(store.env.OPENCODE_PORTABLE_ROOT).toBe(store.root)
+})
+
+// Both clients use share modes from CreateFileW on Windows.
+test.skipIf(process.platform !== "win32")("exclusive operations cannot split a live standalone profile", async () => {
+  await using cli = await storage()
+  cli.zip()
+  const file = path.join(cli.home, "use.lock")
+  const release = exclusive(file)
+  expect(release).toBeDefined()
+  try {
+    expect(exclusive(file)).toBeUndefined()
+    expect(cli.run).toThrow("Cannot lock storage")
+  } finally {
+    release?.()
+  }
+  cli.run()
+  expect(exclusive(file)).toBeUndefined()
+})
+
+test("the first successful service boot protects both databases without requiring them on an unused root", async () => {
+  await using store = await storage()
+  store.moved()
+  protectDatabases(store.root)
+  store.run()
+  for (const db of ["share/opencode/opencode.db", "desktop/data/rune-opencode/opencode.sqlite"]) {
+    const file = path.join(store.root, db)
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, Buffer.alloc(4096))
+    protectDatabases(store.root)
+    protectDatabases(store.root)
+    store.run()
+    fs.unlinkSync(file)
+    expect(store.run).toThrow("Missing storage database")
+    fs.writeFileSync(file, Buffer.alloc(4096))
+  }
 })

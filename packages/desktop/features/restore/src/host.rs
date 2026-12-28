@@ -180,6 +180,8 @@ pub trait RestoreHost: opencode_kernel::AppEnv {
     fn set_attach_files(&mut self, _files: Vec<Attachment>) {}
     /// Replaces path attachments in the composer.
     fn set_attach_paths(&mut self, _paths: Vec<PathAttachment>) {}
+    /// Resolve managed local files for the owner of a persisted draft, before it enters the composer.
+    fn relocate_draft_paths(&self, _key: &TabKey, _paths: &mut [PathAttachment]) {}
     /// Replaces context cards in the composer.
     fn set_attach_context(&mut self, _context: Vec<ContextFile>) {}
 

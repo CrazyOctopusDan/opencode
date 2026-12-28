@@ -197,4 +197,4 @@ impl App {
 #[cfg(windows)]
 mod portable;
 #[cfg(windows)]
-pub(crate) use portable::{data_location, legacy_storage, prepare_portable, start_data_migration, validate_data_location};
+pub(crate) use portable::{credential_profile, data_location, legacy_storage, prepare_portable, start_data_migration, validate_data_location};

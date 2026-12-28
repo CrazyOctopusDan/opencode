@@ -1,6 +1,6 @@
 import { describe, expect } from "bun:test"
 import { ToolFailure } from "@opencode/ai/effect"
-import { Effect, Option, Types } from "effect"
+import { ConfigProvider, Effect, Option, Types } from "effect"
 import type { ToolHooks } from "@opencode/plugin/effect/tool"
 import { Agent } from "@opencode/core/agent"
 import { Environment } from "@opencode/core/environment/index"
@@ -20,7 +20,7 @@ const home = "/home/plan-test"
 const planDirectory = path.join(home, ".opencode", "plan")
 
 /** Runs the plan plugin against stubbed domains, capturing the plan agent and the tool hook. */
-const run = Effect.fnUntraced(function* () {
+const run = Effect.fnUntraced(function* (data = Global.Path.data, env: Record<string, string> = {}) {
   let toolHook: ((input: ToolHooks["execute.after"]) => Effect.Effect<void>) | undefined
   const defaults = Agent.Info.default(plan)
   const planAgent: Types.DeepMutable<Agent.Info> = {
@@ -62,7 +62,8 @@ const run = Effect.fnUntraced(function* () {
       },
     }),
   ).pipe(
-    Effect.provideService(Global.Service, Global.Service.of({ ...Global.make(), home })),
+    Effect.provideService(Global.Service, Global.make({ home, data })),
+    Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))),
     Effect.provideService(Environment.Service, Environment.make(Environment.localID, driver)),
   )
   if (!toolHook) return yield* Effect.die("plan plugin did not register a tool hook")
@@ -91,7 +92,9 @@ describe("plan plugin instructions", () => {
       const instructions = planAgent.instructions
       if (typeof instructions !== "object") return yield* Effect.die("expected selected and unselected instructions")
       expect(instructions.selected).toContain("You are in Plan mode")
-      expect(instructions.selected).toContain("Do not create or update plan files unless the user explicitly asks you to")
+      expect(instructions.selected).toContain(
+        "Do not create or update plan files unless the user explicitly asks you to",
+      )
       expect(instructions.selected).toContain(planDirectory)
       expect(instructions.selected).toContain("Do not modify any other files")
       expect(instructions.unselected).toContain("You are no longer the Plan agent, so you are NO LONGER in Plan mode")
@@ -100,6 +103,22 @@ describe("plan plugin instructions", () => {
 })
 
 describe("plan plugin mutations", () => {
+  it.effect("keeps portable plans under the active data root without granting edits to old plans", () =>
+    Effect.gen(function* () {
+      const root = path.resolve("新 目录", "OpenCodeData")
+      const data = path.join(root, "share", "opencode")
+      const { planAgent } = yield* run(data, { OPENCODE_PORTABLE_ROOT: root })
+      if (typeof planAgent.instructions !== "object") return yield* Effect.die("expected selected instructions")
+      expect(planAgent.instructions.selected).toContain(path.join(data, "plan"))
+      expect(Permission.evaluate("edit", path.join(data, "plan", "new.md"), planAgent.permissions).effect).toBe("allow")
+      expect(Permission.evaluate("edit", path.join(planDirectory, "old.md"), planAgent.permissions).effect).toBe("deny")
+      const other = yield* run(path.join(root, "other"), { OPENCODE_PORTABLE_ROOT: root })
+      expect(Permission.evaluate("edit", path.join(planDirectory, "old.md"), other.planAgent.permissions).effect).toBe(
+        "allow",
+      )
+    }),
+  )
+
   it.effect("does not create the Plan directory during activation", () =>
     Effect.gen(function* () {
       const { files } = yield* run()

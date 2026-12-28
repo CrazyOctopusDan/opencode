@@ -4,13 +4,15 @@ import { ToolFailure } from "@opencode/ai/effect"
 import { define } from "@opencode/plugin/effect/plugin"
 import { Agent } from "@opencode/schema/agent"
 import { Global } from "@opencode/util/global"
-import { Effect } from "effect"
+import { Config, Effect } from "effect"
 import path from "path"
 import { Permission } from "../permission.js"
 
 const plan = Agent.ID.make("plan")
 
-const selected = (directory: string) => `You are in Plan mode. Discuss the plan with the user directly in the conversation. Do not create or update plan files unless the user explicitly asks you to; when they do, write them only in:
+const selected = (
+  directory: string,
+) => `You are in Plan mode. Discuss the plan with the user directly in the conversation. Do not create or update plan files unless the user explicitly asks you to; when they do, write them only in:
 ${directory}
 
 Do not modify any other files or ask a subagent to do so.
@@ -23,7 +25,11 @@ export const Plugin = define({
   id: "opencode.plan",
   effect: Effect.fn(function* (ctx) {
     const global = yield* Global.Service
-    const directory = path.join(global.home, ".opencode", "plan")
+    const root = yield* Config.String("OPENCODE_PORTABLE_ROOT").pipe(Config.withDefault(undefined), Effect.orDie)
+    const directory =
+      root && path.relative(path.join(root, "share", "opencode"), global.data) === ""
+        ? path.join(global.data, "plan")
+        : path.join(global.home, ".opencode", "plan")
     yield* ctx.agent.transform((editor) => {
       editor.update(plan, (item) => {
         item.name = Agent.Name.make("Plan")

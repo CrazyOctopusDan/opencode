@@ -19,7 +19,7 @@ pub(super) enum State {
     Idle,
     Picking,
     Checking,
-    Confirm(PathBuf),
+    Confirm(PathBuf, bool),
     Quitting,
     Failed(String),
 }
@@ -27,7 +27,7 @@ pub(super) enum State {
 enum Event {
     Choose,
     Picked(PathBuf),
-    Validated(PathBuf),
+    Validated(PathBuf, bool),
     Confirm,
     Cancel,
     Failed(String),
@@ -45,9 +45,9 @@ impl State {
         let (next, effect) = match (&*self, event) {
             (Self::Idle | Self::Failed(_), Event::Choose) => (Self::Picking, Effect::Pick),
             (Self::Picking, Event::Picked(parent)) => (Self::Checking, Effect::Validate(parent.join("OpenCodeData"))),
-            (Self::Checking, Event::Validated(target)) => (Self::Confirm(target), Effect::Refresh),
-            (Self::Confirm(target), Event::Confirm) => (Self::Quitting, Effect::RequestQuit(target.clone())),
-            (Self::Picking | Self::Confirm(_) | Self::Failed(_), Event::Cancel) => (Self::Idle, Effect::Refresh),
+            (Self::Checking, Event::Validated(target, saved)) => (Self::Confirm(target, saved), Effect::Refresh),
+            (Self::Confirm(target, _), Event::Confirm) => (Self::Quitting, Effect::RequestQuit(target.clone())),
+            (Self::Picking | Self::Confirm(..) | Self::Failed(_), Event::Cancel) => (Self::Idle, Effect::Refresh),
             (Self::Picking | Self::Checking | Self::Quitting, Event::Failed(message)) => (Self::Failed(message), Effect::Refresh),
             _ => return None,
         };
@@ -83,7 +83,7 @@ fn dispatch(s: &mut App, tx: &mut Tx, event: Event) {
             let deliver = s.deliverer();
             let spawned = rune::task::spawn("check-data-location", move || {
                 let event = match dirs::validate_data_location(&target) {
-                    Ok(()) => Event::Validated(target),
+                    Ok(()) => Event::Validated(target, crate::servers::travelsky::prepare_credential_move()),
                     Err(error) => Event::Failed(error),
                 };
                 deliver(Box::new(move |s: &mut App, tx: &mut Tx| dispatch(s, tx, event)) as Apply);
@@ -140,7 +140,7 @@ pub(super) fn view(s: &App, p: &Pal) -> El {
     let title = if dirs::legacy_storage() { "当前版本使用系统默认目录，以下为主数据路径" } else { "当前目录" };
     let current = settings::setting_with(p, "data-current", title, path_label(p, &dirs::data_location()), open, true);
     let change = match state {
-        State::Confirm(target) => {
+        State::Confirm(target, saved) => {
             let cancel = widgets::button("取消", ButtonVariant::Neutral)
                 .on_press(|s: &mut App, tx: &mut Tx| dispatch(s, tx, Event::Cancel))
                 .build(k)
@@ -149,10 +149,13 @@ pub(super) fn view(s: &App, p: &Pal) -> El {
                 .on_press(|s: &mut App, tx: &mut Tx| dispatch(s, tx, Event::Confirm))
                 .build(k)
                 .key("data-location-confirm");
-            let warning = "请先保存工作。OpenCode 将退出并停止本地服务，复制数据后自动重启。原数据会保留，系统凭据不会迁移。迁移期间请勿再次打开 OpenCode。";
+            let warning = "请先保存工作并退出其他窗口和 CLI。OpenCode 将停服、复制并校验数据，成功后重启。原数据会保留，项目和 Git 工作树仍在原址，请勿删除旧目录。记住的密码仍由系统保管。";
             let about = col().w_full().gap(8.0)
                 .child(path_label(p, target))
                 .child(text(warning).font(UI).color(p.text).wrap());
+            let about = if *saved { about } else {
+                about.child(text("暂时无法更新系统凭据，迁移后可能需要重新登录。").font(UI).color(p.danger).wrap())
+            };
             let actions = row().gap(8.0).child(cancel).child(confirm);
             settings::setting_with(p, "data-confirm", "确认迁移到以下目录？", about, actions, true)
         }

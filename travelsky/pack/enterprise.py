@@ -45,6 +45,9 @@ class Handler(BaseHTTPRequestHandler):
         if body != {"plugin": "open-code"} or self.headers.get("Cookie") != "crowd.token_key=smoke-session":
             return self.send_error(403)
         self.server.calls += 1
+        if mode == "offline":
+            self.close_connection = True
+            return
         if mode == "expired":
             return self.reply({"success": False, "code": 401, "message": "token校验失败，失败原因：过期"})
         if mode == "malformed":
@@ -116,6 +119,9 @@ def check_session(company, registration, *, signed_in):
         return
 
     require(company.calls > 0, "missing model check on restart")
+    company.mode = "offline"
+    state = request(registration, "status")
+    require(state["authenticated"] is True and state.get("message"), "outage discarded an unexpired login")
     company.mode = "malformed"
     state = request(registration, "status")
     require(state["authenticated"] is True and state.get("message"), "malformed model response misclassified")
@@ -128,4 +134,4 @@ def check_session(company, registration, *, signed_in):
     require(request(registration, "status")["authenticated"] is False, "expired session returned")
     require(request(registration, "login")["authenticated"] is True, "relogin failed")
     require(request(registration, "logout")["authenticated"] is False, "logout failed")
-    print("Same-root restart, slow refresh, malformed response, recovery, expiry, relogin and logout passed")
+    print("Restart, slow refresh, offline, malformed response, recovery, expiry, relogin and logout passed")

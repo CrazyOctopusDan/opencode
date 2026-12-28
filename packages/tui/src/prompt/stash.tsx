@@ -1,6 +1,7 @@
 import path from "path"
 import { isDeepStrictEqual } from "node:util"
 import { Flock } from "@opencode/util/flock"
+import { Relocations } from "@opencode/util/relocations"
 import { createSignal, onCleanup, onMount, useContext } from "solid-js"
 import { unwrap } from "solid-js/store"
 import { ClientContext } from "../context/client"
@@ -17,7 +18,7 @@ export type StashEntry = {
 
 export const MAX_STASH_ENTRIES = 50
 
-export function parsePromptStash(text: string) {
+export function parsePromptStash(text: string, relocate?: (path: string) => string) {
   return text
     .split("\n")
     .filter(Boolean)
@@ -26,7 +27,7 @@ export function parsePromptStash(text: string) {
         const value = JSON.parse(line) as unknown
         if (!value || typeof value !== "object") return
         const entry = value as Record<string, unknown>
-        const prompt = parsePromptInfo(entry.prompt)
+        const prompt = parsePromptInfo(entry.prompt, relocate)
         if (!prompt || typeof entry.timestamp !== "number") return
         return { prompt, timestamp: entry.timestamp }
       } catch {
@@ -43,6 +44,7 @@ export const { use: usePromptStash, provider: PromptStashProvider } = createSimp
     const paths = useTuiPaths()
     const client = useContext(ClientContext)
     const stashPath = path.join(paths.state, "prompt-stash.jsonl")
+    const relocate = Relocations.read(paths.state)?.resolve
     const [list, setList] = createSignal<StashEntry[]>([], { equals: isDeepStrictEqual })
     const locks = path.join(paths.state, "locks")
     let pending = Promise.resolve()
@@ -61,13 +63,13 @@ export const { use: usePromptStash, provider: PromptStashProvider } = createSimp
           stashPath,
           async () => {
             const text = await read()
-            const entries = parsePromptStash(text)
+            const entries = parsePromptStash(text, relocate)
             const value = edit(entries)
             const kept = entries.slice(-MAX_STASH_ENTRIES)
             const next = kept.map((line) => JSON.stringify(line) + "\n").join("")
             if (next !== text) await writeText(stashPath, next)
             // Compare selections with what JSONL retains, including omitted optional fields.
-            setList(parsePromptStash(next))
+            setList(parsePromptStash(next, relocate))
             return value
           },
           { dir: locks },
@@ -88,7 +90,7 @@ export const { use: usePromptStash, provider: PromptStashProvider } = createSimp
         if (file && file !== path.basename(stashPath)) return
         pending = pending
           .then(async () => {
-            setList(parsePromptStash(await read()))
+            setList(parsePromptStash(await read(), relocate))
           })
           .catch(console.error)
       })

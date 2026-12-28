@@ -188,6 +188,7 @@ pub(super) fn saved_service_env(
             !matches!(
                 k.to_ascii_uppercase().as_str(),
                 "XDG_CONFIG_HOME" | "XDG_DATA_HOME" | "XDG_CACHE_HOME" | "TEMP" | "TMP" | "TMPDIR" | "RUNE_DIRS_ROOT"
+                    | "BUN_TMPDIR" | "BUN_INSTALL_CACHE_DIR" | "NPM_CONFIG_CACHE"
                     | "OPENCODE_DB" | "OPENCODE_CONFIG" | "OPENCODE_CONFIG_DIR" | "OPENCODE_TEST_HOME"
             )
         });

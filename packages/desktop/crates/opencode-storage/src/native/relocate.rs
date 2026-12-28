@@ -9,11 +9,27 @@ use rune_sha::Sha256;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 
+mod publication;
+mod references;
+pub use publication::{PENDING, recover};
+pub use references::history;
+
+const MAIN: &str = "share/opencode/opencode.db";
+const DESKTOP: &str = "desktop/data/rune-opencode/opencode.sqlite";
+const REQUIRED: &str = ".opencode-db-required";
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Location {
     pub version: u8,
     pub root: PathBuf,
     pub id: String,
+}
+
+impl Location {
+    fn valid(&self) -> bool {
+        self.version == 1 && self.root.is_absolute() && self.id.len() == 32
+            && self.id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
 }
 
 pub const FOLDERS: [&str; 6] = ["desktop", "state", "config", "share", "cache", "tmp"];
@@ -58,9 +74,7 @@ pub fn location(home: &Path) -> io::Result<Option<Location>> {
     }
     plain(&file)?;
     let value: Location = serde_json::from_slice(&fs::read(&file)?)?;
-    if value.version != 1 || !value.root.is_absolute() || value.id.len() != 32
-        || !value.id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
+    if !value.valid() {
         return Err(invalid(&file, "invalid storage pointer"));
     }
     Ok(Some(value))
@@ -76,6 +90,19 @@ pub fn verify_root(root: &Path, id: &str) -> io::Result<()> {
         let child = root.join(name);
         if !check(&child)?.is_dir() {
             return Err(invalid(&child, "expected directory"));
+        }
+    }
+    verify_databases(root)
+}
+
+pub fn verify_databases(root: &Path) -> io::Result<()> {
+    for (flag, database) in [(REQUIRED, MAIN), (".opencode-desktop-required", DESKTOP)] {
+        if root.join(flag).try_exists()? {
+            let file = root.join(database);
+            plain(&file)?;
+            if !file.is_file() || file.metadata()?.len() < 100 {
+                return Err(invalid(&file, "原有数据库不完整，已停止启动。"));
+            }
         }
     }
     Ok(())
@@ -114,26 +141,47 @@ fn hash(path: &Path) -> io::Result<[u8; 32]> {
     }
 }
 
-type Manifest = BTreeMap<PathBuf, Option<[u8; 32]>>;
+#[derive(Eq, PartialEq)]
+struct Content {
+    digest: [u8; 32],
+    bytes: u64,
+}
+
+type Manifest = BTreeMap<PathBuf, Option<Content>>;
 
 fn inventory(
     source: &Path,
     relative: &Path,
-    entries: &mut Manifest,
-    guards: &mut Vec<File>,
+    visit: &mut dyn FnMut(&Path, &Path, &fs::Metadata) -> io::Result<()>,
     roots: &[(PathBuf, PathBuf)],
 ) -> io::Result<()> {
     let meta = check(source)?;
+    if source.file_name().is_some_and(|name| name.eq_ignore_ascii_case(".git")) {
+        return Err(invalid(source, "数据目录内有 Git 仓库或工作树，已保留原址并停止迁移。"));
+    }
     if meta.is_dir() {
-        entries.insert(relative.to_owned(), None);
+        visit(source, relative, &meta)?;
         for child in fs::read_dir(source)? {
             let child = child?;
             // Windows nests Cache and Logs under state. Each explicitly mapped
             // subtree belongs only at its new location, never in both places.
             let path = child.path();
             if roots.iter().any(|(dir, _)| dir == &path) { continue; }
-            inventory(&path, &relative.join(child.file_name()), entries, guards, roots)?;
+            // Git links worktrees in both directions. Keep all of them, including
+            // unregistered checkouts and dirty files, at their original location.
+            if relative == Path::new("share/opencode") && child.file_name().eq_ignore_ascii_case("worktree") {
+                continue;
+            }
+            inventory(&path, &relative.join(child.file_name()), visit, roots)?;
         }
+        return Ok(());
+    }
+    visit(source, relative, &meta)
+}
+
+fn record(source: &Path, relative: &Path, meta: &fs::Metadata, entries: &mut Manifest, guards: &mut Vec<File>) -> io::Result<()> {
+    if meta.is_dir() {
+        entries.insert(relative.to_owned(), None);
         return Ok(());
     }
     let name = source.file_name().unwrap_or_default().to_string_lossy();
@@ -149,7 +197,7 @@ fn inventory(
             return Ok(());
         }
     }
-    if entries.insert(relative.to_owned(), Some(hash(source)?)).is_some() {
+    if entries.insert(relative.to_owned(), Some(Content { digest: hash(source)?, bytes: meta.len() })).is_some() {
         return Err(invalid(source, "duplicate destination"));
     }
     Ok(())
@@ -159,7 +207,7 @@ fn database(name: &str) -> bool {
     name.starts_with("opencode") && (name.ends_with(".sqlite") || name.ends_with(".db"))
 }
 
-fn verify_sqlite(file: &Path) -> io::Result<()> {
+fn verify_sqlite(file: &Path, entries: &Manifest, sources: &[(PathBuf, PathBuf)]) -> io::Result<()> {
     let error = |e: rusqlite::Error| invalid(file, &e.to_string());
     let mut wal = file.as_os_str().to_owned();
     wal.push("-wal");
@@ -172,6 +220,7 @@ fn verify_sqlite(file: &Path) -> io::Result<()> {
         return Err(invalid(file, "incomplete database"));
     }
     let db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(error)?;
+    db.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA trusted_schema=OFF").map_err(error)?;
     let page: u32 = db.query_row("PRAGMA page_size", [], |r| r.get(0)).map_err(error)?;
     // SQLite can discard a damaged tail and still report integrity_check = ok.
     // Require a complete checkpoint of every frame in our private copy. Reject
@@ -186,11 +235,16 @@ fn verify_sqlite(file: &Path) -> io::Result<()> {
     if result != "ok" {
         return Err(invalid(file, &result));
     }
+    if db.prepare("PRAGMA foreign_key_check").map_err(error)?.exists([]).map_err(error)? {
+        return Err(invalid(file, "数据库外键校验失败。"));
+    }
+    if file.ends_with(MAIN) {
+        references::verify(&db, file, entries, sources)?;
+    }
     db.close().map_err(|(_, e)| error(e))
 }
 
-fn scan(sources: &[(PathBuf, PathBuf)], guards: &mut Vec<File>) -> io::Result<Manifest> {
-    let mut entries = Manifest::new();
+fn walk(sources: &[(PathBuf, PathBuf)], mut visit: impl FnMut(&Path, &Path, &fs::Metadata) -> io::Result<()>) -> io::Result<()> {
     for (source, relative) in sources {
         if relative.components().any(|c| !matches!(c, std::path::Component::Normal(_))) || relative.as_os_str().is_empty() {
             return Err(invalid(relative, "invalid profile folder"));
@@ -200,9 +254,34 @@ fn scan(sources: &[(PathBuf, PathBuf)], guards: &mut Vec<File>) -> io::Result<Ma
             result => { result?; }
         }
         plain(source)?;
-        inventory(source, relative, &mut entries, guards, sources)?;
+        inventory(source, relative, &mut visit, sources)?;
     }
+    Ok(())
+}
+
+pub fn required_bytes(sources: &[(PathBuf, PathBuf)]) -> io::Result<u64> {
+    let mut bytes = 0u64;
+    walk(sources, |_, path, meta| {
+        // Allow a full additional WAL worth of growth during checkpoint.
+        let size = meta.len().max(1).div_ceil(4096).saturating_mul(4096);
+        bytes = bytes.saturating_add(size);
+        if path.as_os_str().to_string_lossy().ends_with("-wal") {
+            bytes = bytes.saturating_add(size);
+        }
+        Ok(())
+    })?;
+    Ok(bytes)
+}
+
+fn scan(sources: &[(PathBuf, PathBuf)], guards: &mut Vec<File>) -> io::Result<Manifest> {
+    let mut entries = Manifest::new();
+    walk(sources, |source, relative, meta| record(source, relative, meta, &mut entries, guards))?;
     Ok(entries)
+}
+
+pub enum Source<'a> {
+    New,
+    Existing { paths: &'a [(PathBuf, PathBuf)], had_service_db: bool },
 }
 
 /// The caller holds the control and current root locks for this entire transaction.
@@ -210,10 +289,23 @@ fn scan(sources: &[(PathBuf, PathBuf)], guards: &mut Vec<File>) -> io::Result<Ma
 pub fn migrate(
     home: &Path,
     expected: Option<&Location>,
-    sources: &[(PathBuf, PathBuf)],
+    source: Source<'_>,
     next: &Location,
+    create_private: fn(&Path) -> io::Result<()>,
     publish: fn(&Path, &Path, bool) -> io::Result<()>,
 ) -> io::Result<()> {
+    if !next.valid() || expected.is_some_and(|old| old.id == next.id) {
+        return Err(invalid(home, "invalid destination identity"));
+    }
+    let (sources, had_service_db) = match source {
+        Source::New if expected.is_none() => (&[][..], false),
+        Source::New => return Err(invalid(home, "existing profile")),
+        Source::Existing { paths, had_service_db } if !paths.is_empty() => (paths, had_service_db),
+        Source::Existing { .. } => return Err(invalid(home, "missing storage source")),
+    };
+    if let Some(old) = expected {
+        verify_root(&old.root, &old.id)?;
+    }
     let parent = next.root.parent().ok_or_else(|| invalid(&next.root, "missing parent"))?;
     plain(parent)?;
     if next.root.try_exists()? || location(home)?.as_ref() != expected {
@@ -222,57 +314,75 @@ pub fn migrate(
     let stage = parent.join(format!(".opencode-{}.partial", next.id));
     let mut guards = Vec::new();
     let entries = scan(sources, &mut guards)?;
-    if !entries.iter().any(|(p, hash)| hash.is_some() && p.ends_with("desktop/data/rune-opencode/opencode.sqlite")) {
+    if !sources.is_empty() && !entries.get(Path::new(DESKTOP)).is_some_and(Option::is_some) {
         return Err(invalid(home, "desktop settings database missing"));
     }
-    fs::create_dir(&stage)?;
+    let main = entries.get(Path::new(MAIN)).is_some_and(Option::is_some);
+    if !main && (had_service_db || expected.map_or(home, |old| &old.root).join(REQUIRED).try_exists()?) {
+        return Err(invalid(home, "原服务数据库缺失，未迁移。"));
+    }
+    publication::begin(home, expected, next, publish)?;
+    create_private(&stage)?;
     for name in FOLDERS {
         fs::create_dir(stage.join(name))?;
     }
-    for (relative, digest) in &entries {
-        let path = stage.join(relative);
-        let Some(digest) = digest else {
-            fs::create_dir_all(&path)?;
-            continue;
-        };
-        let (source, prefix) = sources.iter().find(|(_, prefix)| relative.starts_with(prefix))
-            .ok_or_else(|| invalid(relative, "unknown profile folder"))?;
-        let original = source.join(relative.strip_prefix(prefix).map_err(io::Error::other)?);
-        let mut output = File::create_new(&path)?;
-        io::copy(&mut reader(&original)?, &mut output)?;
-        output.sync_all()?;
-        drop(output);
-        if hash(&path)? != *digest {
-            return Err(invalid(&path, "copy verification failed"));
+    // Check registered worktrees against the recovered main DB before copying
+    // any application subtrees. A nonstandard checkout under them blocks the move.
+    let main_file = |path: &Path| path == Path::new(MAIN) || path == Path::new("share/opencode/opencode.db-wal")
+        || path == Path::new("share/opencode/opencode.db-journal");
+    if main {
+        fs::create_dir_all(stage.join("share/opencode"))?;
+        for (relative, content) in &entries {
+            if main_file(relative) {
+                copy(&stage, sources, relative, content.as_ref())?;
+            }
+        }
+        verify_sqlite(&stage.join(MAIN), &entries, sources)?;
+    }
+    for (relative, content) in &entries {
+        if !main || !main_file(relative) {
+            copy(&stage, sources, relative, content.as_ref())?;
         }
     }
-    for (relative, digest) in &entries {
-        if digest.is_some() && relative.file_name().and_then(|s| s.to_str()).is_some_and(database) {
-            verify_sqlite(&stage.join(relative))?;
+    for (relative, content) in &entries {
+        if relative != Path::new(MAIN) && content.is_some() && relative.file_name().and_then(|s| s.to_str()).is_some_and(database) {
+            verify_sqlite(&stage.join(relative), &entries, sources)?;
         }
     }
     if scan(sources, &mut Vec::new())? != entries {
         return Err(invalid(home, "source changed during migration"));
     }
-    write_new(&stage.join(".opencode-id"), next.id.as_bytes())?;
-    verify_root(&stage, &next.id)?;
-    let pending = home.join(format!(".location-{}.tmp", next.id));
-    write_new(&pending, &serde_json::to_vec(next)?)?;
-    if next.root.try_exists()? || location(home)?.as_ref() != expected {
-        return Err(invalid(home, "storage changed during migration"));
+    if !sources.is_empty() {
+        references::save(&stage, sources, expected, next)?;
+        write_new(&stage.join(".opencode-desktop-required"), &[])?;
     }
-    publish(&stage, &next.root, false)?;
-    verify_root(&next.root, &next.id)?;
-    let marker = home.join("location.required");
-    let first = !marker.try_exists()?;
-    if first {
-        let staged_marker = home.join(format!(".required-{}.tmp", next.id));
-        write_new(&staged_marker, b"1")?;
-        publish(&staged_marker, &marker, false)?;
+    if main {
+        write_new(&stage.join(REQUIRED), &[])?;
     }
-    let result = publish(&pending, &home.join("location.json"), expected.is_some());
-    if first && result.is_err() {
-        fs::remove_file(marker)?;
+    publication::commit(home, expected, next, &stage, publish)
+}
+
+fn copy(stage: &Path, sources: &[(PathBuf, PathBuf)], relative: &Path, content: Option<&Content>) -> io::Result<()> {
+    let path = stage.join(relative);
+    let Some(content) = content else {
+        return fs::create_dir_all(&path);
+    };
+    let (source, prefix) = sources.iter().find(|(_, prefix)| relative.starts_with(prefix))
+        .ok_or_else(|| invalid(relative, "unknown profile folder"))?;
+    let original = source.join(relative.strip_prefix(prefix).map_err(io::Error::other)?);
+    let mut output = File::create_new(&path)?;
+    io::copy(&mut reader(&original)?, &mut output)?;
+    output.sync_all()?;
+    drop(output);
+    // Blob-store files are deliberately read-only. Only carry this flag over,
+    // never the old volume's ACL or owner.
+    if relative.starts_with("share/opencode/blobs") {
+        let mut permissions = path.metadata()?.permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions)?;
     }
-    result
+    if hash(&path)? != content.digest {
+        return Err(invalid(&path, "copy verification failed"));
+    }
+    Ok(())
 }

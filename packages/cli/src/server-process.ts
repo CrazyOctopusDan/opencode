@@ -19,6 +19,7 @@ import { ServiceRegistration } from "./services/service-registration"
 import { RemoteTunnel } from "./services/remote-tunnel"
 import { WebUi } from "./services/web-ui"
 import { databasePath } from "./database-path"
+import { protectDatabases } from "./portable"
 
 export type Mode = "default" | "service" | "stdio"
 
@@ -70,9 +71,27 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
       const registrationFile = options.mode === "service" ? yield* ServiceConfig.registrationFile() : undefined
       const config = options.mode === "service" ? yield* ServiceConfig.read() : {}
       const hostname = options.hostname ?? config.hostname ?? "127.0.0.1"
-      const port = options.port ?? config.port ?? (options.mode === "service" ? ServiceConfig.defaultPort() : undefined)
+      const portable =
+        registrationFile !== undefined && process.platform === "win32" && process.env.OPENCODE_PORTABLE_ROOT
+      if (portable) {
+        // Elect one writer per registration even when several independent portable profiles start together.
+        // A process exit releases the Windows handle, including after a failed boot.
+        const { exclusive } = yield* Effect.promise(() => import("./portable-lock"))
+        const release = yield* Effect.acquireRelease(
+          Effect.try(() => exclusive(registrationFile + ".lock")),
+          (close) => Effect.sync(() => close?.()),
+        )
+        if (!release || (yield* Service.discover({ file: registrationFile }))) return
+      }
+      // The registration publishes the actual bound port. Avoid probing another profile's fixed
+      // port with our credentials, and let Windows skip occupied and excluded port ranges.
+      const automatic =
+        !!portable && hostname === "127.0.0.1" && options.port === undefined && config.port === undefined
+      const port = automatic
+        ? 0
+        : (options.port ?? config.port ?? (options.mode === "service" ? ServiceConfig.defaultPort() : undefined))
       const findIncumbent =
-        registrationFile !== undefined && port !== undefined
+        !automatic && registrationFile !== undefined && port !== undefined
           ? Service.incumbent({ file: registrationFile, url: serviceURL(hostname, port) })
           : undefined
       if (findIncumbent !== undefined && (yield* findIncumbent) !== undefined) return
@@ -211,6 +230,7 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
         }),
       )
       if (server === undefined) return
+      if (portable) yield* Effect.try(() => protectDatabases(portable))
       if (registrationFile !== undefined && config.remote !== undefined && NetAddress.isInetAddress(server.address)) {
         const bound = NetAddress.formatIp(server.address.address)
         // A wildcard bind also listens on loopback, which is all the tunnel needs to reach.

@@ -5,10 +5,12 @@ import { sqliteLayer } from "#sqlite"
 import { Context, Effect, Layer, Schema, Semaphore } from "effect"
 import type { SqlClient } from "effect/sql"
 import { Global } from "@opencode/util/global"
+import { Relocations } from "@opencode/util/relocations"
 import { closeSync, existsSync, openSync } from "node:fs"
 import { chmod } from "node:fs/promises"
 import { isAbsolute, join } from "path"
 import { DatabaseMigration } from "./migration.js"
+import { relocate } from "./relocate.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 
 const makeDatabase = EffectDrizzleSqlite.makeWithDefaults()
@@ -16,6 +18,7 @@ type DatabaseShape = Effect.Success<typeof makeDatabase>
 
 export interface Interface {
   db: DatabaseShape
+  relocate?: (path: string) => string
 }
 
 export const Options = Schema.Struct({
@@ -32,7 +35,7 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/st
 // cross-object I/O.
 // Only a database file the user opens imports their legacy auth.json; in-memory and injected databases belong to
 // embedders and tests, which must not pick up the user's credentials.
-const databaseLayer = (lock: Effect.Effect<Semaphore.Semaphore>, legacyCredentials = false) =>
+const databaseLayer = (lock: Effect.Effect<Semaphore.Semaphore>, filename?: string) =>
   Layer.effect(
     Service,
     Effect.gen(function* () {
@@ -46,9 +49,15 @@ const databaseLayer = (lock: Effect.Effect<Semaphore.Semaphore>, legacyCredentia
         yield* db.run("PRAGMA foreign_keys = ON")
       }
       const semaphore = yield* lock
-      yield* semaphore.withPermit(DatabaseMigration.apply(db, { legacyCredentials }))
-
-      return { db }
+      const global = yield* Global.Service
+      const moved =
+        filename === join(global.data, "opencode.db") ? Relocations.read(global.state, global.data) : undefined
+      yield* semaphore.withPermit(
+        DatabaseMigration.apply(db, { legacyCredentials: filename !== undefined }).pipe(
+          Effect.andThen(() => (moved ? relocate(db, moved) : Effect.void)),
+        ),
+      )
+      return { db, relocate: moved?.resolve }
     }).pipe(Effect.orDie),
   )
 
@@ -70,7 +79,7 @@ export function layer(options: Options = { path: ":memory:" }) {
       const provide = (filename: string) =>
         (filename === ":memory:"
           ? databaseLayer(Semaphore.make(1))
-          : databaseLayer(Effect.succeed(lockFor(filename)), true)
+          : databaseLayer(Effect.succeed(lockFor(filename)), filename)
         ).pipe(Layer.provide(sqliteLayer({ filename })))
       const filename = options.path ?? ":memory:"
       if (filename === ":memory:") return provide(filename)

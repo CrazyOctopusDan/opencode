@@ -62,7 +62,8 @@ const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const bus = yield* Bus.Service
-    const db = (yield* Database.Service).db
+    const database = yield* Database.Service
+    const db = database.db
     const environments = yield* Environments.Service
     const scope = yield* Effect.scope
     // The sessions a client listed since this process started, which events keep current; any other catches up when
@@ -104,7 +105,8 @@ const layer = Layer.effect(
             Effect.orElseSucceed(() => undefined),
           )
         : undefined
-      return { directory: row.directory, environmentID, environment, home } satisfies Placement
+      const relocate = row.workspaceID === null ? database.relocate : undefined
+      return { directory: row.directory, environmentID, environment, home, relocate } satisfies Placement
     })
 
     // A staged revert hides its message and what follows, so a client learns of changes to those rows only once it is
@@ -533,6 +535,7 @@ interface Placement {
   /** Where the session's files are checked: the server's own disk, or its workspace sandbox. Missing while cold. */
   readonly environment?: Environment.Interface
   readonly home?: string
+  readonly relocate?: (path: string) => string
 }
 
 /**
@@ -636,7 +639,7 @@ const assetRows = Effect.fnUntraced(function* (
     Effect.catchTag("Session.MessageDecodeError", () => Effect.succeed([])),
   )
   if (!message) return { rows: [], checked: true }
-  const drafts = extract(message, place.directory, place.home)
+  const drafts = extract(message, place.directory, place.home, place.relocate)
   const hashes = [...new Set(drafts.flatMap((draft) => (draft.hash ? [draft.hash] : [])))]
   const blobs = hashes.length === 0 ? new Map<string, Blob>() : yield* blobsOf(db, sessionID, hashes)
   const environment = place.environment
@@ -798,7 +801,12 @@ const ordinal = (part: number, item: number) => part * SLOTS + item
 const GENERATORS = ["generate_image", "experimental_image_generate", "generate_video", "experimental_video_generate"]
 
 /** The assets a message shows, in order. Reads nothing: bytes, blobs and files are looked up afterwards. */
-export function extract(message: SessionMessage.Info | SessionStored.User, directory: string, home?: string): Draft[] {
+export function extract(
+  message: SessionMessage.Info | SessionStored.User,
+  directory: string,
+  home?: string,
+  relocate?: (path: string) => string,
+): Draft[] {
   const flavor = pathFlavor(directory)
   // A UNC path, a device path or a protocol-relative URL names another host, which a check would contact, whatever
   // named it: only the session's own folder may be on one. What is left with no path and no bytes shows nothing.
@@ -809,7 +817,7 @@ export function extract(message: SessionMessage.Info | SessionStored.User, direc
   }
   return draftsOf(message, directory, home).flatMap((draft): Draft[] => {
     if (!draft.candidates) return [draft]
-    const candidates = draft.candidates.filter(reachable)
+    const candidates = (relocate ? draft.candidates.map(relocate) : draft.candidates).filter(reachable)
     if (candidates.length > 0) return [{ ...draft, candidates }]
     // Its bytes still show, and as it names no file there is nothing to check.
     return draft.hash ? [{ ...draft, candidates: undefined }] : []

@@ -15,11 +15,16 @@ use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, Wa
 
 use super::{PROFILE, check_saved, control, local, lock, notice, overlap, writable};
 
+mod volume;
+pub(super) use volume::check_destination;
+
 const REQUEST: &str = "OPENCODE_MOVE_REQUEST";
 
 #[derive(Serialize, Deserialize)]
 struct Request {
     pid: u32,
+    #[serde(default)]
+    had_service_db: bool,
     from: Option<Location>,
     next: Location,
 }
@@ -66,20 +71,49 @@ fn sources(root: Option<&Path>) -> io::Result<Vec<(PathBuf, PathBuf)>> {
     Ok(paths)
 }
 
-fn validate(home: &Path, root: Option<&Path>, target: &Path) -> io::Result<Vec<(PathBuf, PathBuf)>> {
-    local(target)?;
-    if target.file_name().is_none_or(|name| name != "OpenCodeData") || target.try_exists()? {
-        return Err(io::Error::other("目标目录已存在或名称无效，请另选一个文件夹，旧目录不会被覆盖。"));
+// Acquire exclusive handles only when recovery is needed. Normal launches are shared.
+pub(super) fn recover(home: &Path) -> io::Result<()> {
+    if home.join(relocate::PENDING).try_exists()? {
+        let _desktop = lock(home, "desktop.lock", true)?;
+        let _users = lock(home, "use.lock", true)?;
+        relocate::recover(home)?;
     }
+    Ok(())
+}
+
+fn destination(home: &Path, target: &Path) -> io::Result<()> {
+    local(target)?;
     let parent = target.parent().ok_or_else(|| io::Error::other("目标路径无效"))?;
-    relocate::plain(parent)?;
+    if overlap(home, target) || target.file_name().is_none_or(|name| name != "OpenCodeData") {
+        return Err(io::Error::other("请选择独立的新数据目录。"));
+    }
+    check_destination(parent, 0)?;
+    if target.try_exists()? {
+        return Err(io::Error::other("目标目录已存在，请另选一个文件夹，旧目录不会被覆盖。"));
+    }
+    writable(parent)
+}
+
+/// First launch only. The bootstrap owns both exclusive locks and has already
+/// established that there is no legacy profile to migrate.
+pub(super) fn initialize(home: &Path, target: &Path) -> io::Result<()> {
+    destination(home, target)?;
+    let next = Location { version: 1, root: target.to_owned(), id: nonce()? };
+    let result = relocate::migrate(home, None, relocate::Source::New, &next, volume::create_private, publish);
+    if result.is_err() {
+        relocate::recover(home)?;
+    }
+    result
+}
+
+fn validate(home: &Path, root: Option<&Path>, target: &Path) -> io::Result<Vec<(PathBuf, PathBuf)>> {
+    destination(home, target)?;
     let paths = sources(root)?;
-    if overlap(home, target) || root.is_some_and(|r| overlap(r, target))
+    if root.is_some_and(|r| overlap(r, target))
         || paths.iter().any(|(dir, _)| overlap(dir, target))
     {
         return Err(io::Error::other("新位置不能和现有数据或引导目录重叠。"));
     }
-    writable(parent)?;
     Ok(paths)
 }
 
@@ -88,7 +122,13 @@ pub(crate) fn validate_data_location(target: &Path) -> Result<(), String> {
     if let Some(key) = profile.pinned {
         return Err(format!("{key} 固定了原数据位置。请先备份数据、解除覆盖并重新启动。"));
     }
-    validate(&profile.home, profile.root(), target).map(|_| ()).map_err(|e| e.to_string())
+    let paths = validate(&profile.home, profile.root(), target).map_err(|e| e.to_string())?;
+    preflight(target, &paths).map_err(|e| e.to_string())
+}
+
+fn preflight(target: &Path, paths: &[(PathBuf, PathBuf)]) -> io::Result<()> {
+    let parent = target.parent().ok_or_else(|| io::Error::other("目标路径无效"))?;
+    check_destination(parent, relocate::required_bytes(paths)?)
 }
 
 pub(crate) fn start_data_migration(target: &Path) -> Result<(), String> {
@@ -98,6 +138,7 @@ pub(crate) fn start_data_migration(target: &Path) -> Result<(), String> {
         let file = profile.home.join(format!(".move-{id}.json"));
         let request = Request {
             pid: std::process::id(),
+            had_service_db: sources(profile.root())?[0].0.join("opencode.db").try_exists()?,
             from: profile.location.clone(),
             next: Location { version: 1, root: target.to_owned(), id: id.clone() },
         };
@@ -130,12 +171,13 @@ fn wait_for_exit(pid: u32) -> io::Result<()> {
     Ok(())
 }
 
+fn wide(path: &Path) -> Vec<u16> {
+    let path = path.as_os_str().encode_wide().map(|c| if c == 47 { 92 } else { c });
+    r"\\?\".encode_utf16().chain(path).chain([0]).collect()
+}
+
 // Use same-volume, write-through moves only. Never replace an existing destination tree.
 fn publish(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
-    fn wide(path: &Path) -> Vec<u16> {
-        let path = path.as_os_str().encode_wide().map(|c| if c == 47 { 92 } else { c });
-        r"\\?\".encode_utf16().chain(path).chain([0]).collect()
-    }
     let flags = MOVEFILE_WRITE_THROUGH | if replace { MOVEFILE_REPLACE_EXISTING } else { 0 };
     // SAFETY: local() restricted both paths to absolute drive paths; buffers outlive this call.
     #[allow(unsafe_code)]
@@ -159,7 +201,7 @@ fn perform(id: &str) -> io::Result<PathBuf> {
     fs::remove_file(path)?;
     wait_for_exit(request.pid)?;
     let _desktop = lock(&home, "desktop.lock", true)?;
-    if relocate::location(&home)? != request.from {
+    if home.join(relocate::PENDING).try_exists()? || relocate::location(&home)? != request.from {
         return Err(io::Error::other("数据路径已变更，请重新选择。"));
     }
     let mut selected = (home.file_name().is_some_and(|n| n == "data")).then_some(home.as_path());
@@ -183,7 +225,16 @@ fn perform(id: &str) -> io::Result<PathBuf> {
             return Err(io::Error::other("本地服务尚未完全停止，迁移已取消。"));
         }
     }
-    relocate::migrate(&home, request.from.as_ref(), &paths, &request.next, publish)?;
+    preflight(&request.next.root, &paths)?;
+    let source = relocate::Source::Existing { paths: &paths, had_service_db: request.had_service_db };
+    if let Err(error) = relocate::migrate(
+        &home, request.from.as_ref(), source, &request.next, volume::create_private, publish,
+    ) {
+        relocate::recover(&home)?;
+        return Err(io::Error::other(format!(
+            "{error}\n中断的副本可能仍在目标盘（.opencode-{}.partial 或 OpenCodeData），请保留并另选空目录重试。", request.next.id
+        )));
+    }
     Ok(request.next.root)
 }
 
@@ -196,7 +247,7 @@ pub(super) fn run_if_requested() {
             std::process::exit(1);
         }
     };
-    notice(&format!("数据已迁移至 {}。旧数据已保留。确定后重新启动。", path.display()), false);
+    notice(&format!("数据已迁移至 {}。旧数据已保留，Git 工作树仍在原址，请勿删除原目录。确定后重新启动。", path.display()), false);
     let restart = env::current_exe().and_then(|exe| Command::new(exe).env_remove(REQUEST).spawn());
     if let Err(e) = restart {
         notice(&format!("数据位置已切换，请手动重新打开 OpenCode。\n{e}"), true);

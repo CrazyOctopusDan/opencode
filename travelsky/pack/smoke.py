@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -78,7 +79,8 @@ def environment(home, win):
         stale = home / "ignored"
         for name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
                      "OPENCODE_DB", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_TEST_HOME",
-                     "OPENCODE_PORTABLE_ROOT", "RUNE_DIRS_ROOT"):
+                     "OPENCODE_PORTABLE_ROOT", "RUNE_DIRS_ROOT", "BUN_TMPDIR", "BUN_INSTALL_CACHE_DIR",
+                     "NPM_CONFIG_CACHE"):
             env[name] = str(stale / name)
     else:
         runtime = home / "runtime"
@@ -128,10 +130,7 @@ def smoke(app, home, env, data, version, *, check_ui=False, company=None, signed
     desktop = data / "desktop"
     registration = data / "state/opencode/service.json"
     require(not registration.exists(), "unexpected existing registration")
-    for program, expected in [(exe, f"opencode-rune {version} (stable)"), (cli, f"opencode v{version}")]:
-        require(output(program, home, env, "--version") == expected, f"wrong version from {program.name}")
-    if win:
-        check_paths(cli, home, env, data)
+    fresh = win and not (app / "data/profile.id").exists()
     argv = [exe]
     if check_ui:
         require(not any(desktop.rglob("launch-marks.log")), "UI smoke requires fresh launch markers")
@@ -142,6 +141,9 @@ def smoke(app, home, env, data, version, *, check_ui=False, company=None, signed
     launch_log = tempfile.TemporaryFile(dir=env["TMP"])
     child = subprocess.Popen(argv, cwd=home, env=env, stdout=launch_log, stderr=subprocess.STDOUT)
     try:
+        if fresh:
+            from windows_storage import first_run
+            first_run(child, app / "data")
         deadline = time.monotonic() + 120
         service_ready = False
         while time.monotonic() < deadline:
@@ -162,6 +164,8 @@ def smoke(app, home, env, data, version, *, check_ui=False, company=None, signed
             print("Windows default UI" if win else "Linux X11 CPU renderer",
                   "reported first frame, input ready and",
                   "signed-in gate" if signed_in else "visible username, password and login controls")
+        for program, expected in [(exe, f"opencode-rune {version} (stable)"), (cli, f"opencode v{version}")]:
+            require(output(program, home, env, "--version") == expected, f"wrong version from {program.name}")
         staged = list(desktop.rglob("cli/*/" + cli.name))
         require(len(staged) == 1 and digest(staged[0]) == digest(cli), "wrong staged CLI")
         if win:
@@ -175,6 +179,11 @@ def smoke(app, home, env, data, version, *, check_ui=False, company=None, signed
                 require(not (app / "data/state/opencode/service.json").exists(), "service returned to old root")
         require((data / "share/opencode").is_dir(), "unexpected service data root")
         info = json.loads(registration.read_text(encoding="utf-8"))
+        if win and company is not None:
+            require(urllib.parse.urlsplit(info["url"]).port != 0x70DE, "used the occupied Windows default port")
+            # Launch a real contender against an active portable registration.
+            output(cli, home, env, "serve", "--service")
+            require(json.loads(registration.read_bytes())["pid"] == info["pid"], "duplicate service replaced the owner")
         require(output(cli, home, env, "service", "status") == info["url"], "CLI and Desktop found different services")
         require(child.poll() is None, "Desktop exited after startup")
         print("Desktop started with the matching CLI and authenticated local service")
@@ -230,7 +239,7 @@ def main(source, standalone=None):
             smoke(source, home, env, home, version, check_ui=True)
             return
 
-        from windows_storage import move_profile, reject_storage, simulate_location
+        from windows_storage import cancel_first_run, move_profile, reject_storage, simulate_location
 
         require({file.name for file in (source / "data").iterdir()} == {"README.txt"}, "use a fresh ZIP extraction")
         # Exercise missing bootstrap before first use. Windows can deny renaming a used profile tree.
@@ -239,9 +248,20 @@ def main(source, standalone=None):
         reject_storage(app, home, env, "missing portable bootstrap", "ENOENT")
         require(not (app / "data").exists(), "missing portable bootstrap was silently recreated")
         shutil.copytree(source / "data", app / "data")
+        cancel_first_run(app, home, env)
         if standalone:
             check_paths(standalone / "opencode.exe", home, env, standalone / "data")
-        with synthetic() as company:
+        with synthetic() as company, socket.socket() as occupied:
+            # Neither Desktop nor CLI should touch this unrelated port with a local credential.
+            try:
+                occupied.bind(("127.0.0.1", 0x70DE))
+                occupied.listen()
+                listening = True
+            except OSError as error:
+                if error.winerror not in (10048, 10013):
+                    raise
+                listening = False
+                print("Windows default port already in use or excluded")
             # An inherited proxy must not intercept Desktop's private service or the loopback fixture.
             isolated = {**env, "OPENCODE_TEMPO_ENV": "test", "OPENCODE_TEMPO_BASE_URL": company.url,
                         "HTTP_PROXY": "http://127.0.0.1:1", "HTTPS_PROXY": "http://127.0.0.1:1", "NO_PROXY": ""}
@@ -251,16 +271,34 @@ def main(source, standalone=None):
             company.mode = "slow"
             company.calls = 0
             smoke(app, home, isolated, app / "data", version, check_ui=True, company=company, signed_in=True)
+            if listening:
+                occupied.setblocking(False)
+                try:
+                    unexpected, _ = occupied.accept()
+                except BlockingIOError:
+                    pass
+                else:
+                    unexpected.close()
+                    raise SystemExit("unexpected connection to unrelated port during first launch or restart")
+            print("Occupied Windows default port, authenticated registration and single service verified")
         target = simulate_location(app, home, env)
         if standalone:
-            shared = {**env, "OPENCODE_PORTABLE_HOME": str(app / "data")}
-            check_paths(standalone / "opencode.exe", home, shared, target)
-        smoke(app, home, env, target, version)
-        moved = move_profile(app, home, env, target)
-        if standalone:
-            check_paths(standalone / "opencode.exe", home, shared, moved)
-        print("Windows storage: restart after running the packaged migration helper")
-        smoke(app, home, env, moved, version)
+            output(standalone / "opencode.exe", home, env, "storage", "link", str(app / "data"))
+            check_paths(standalone / "opencode.exe", home, env, target)
+        with synthetic() as company:
+            isolated = {**env, "OPENCODE_TEMPO_ENV": "test", "OPENCODE_TEMPO_BASE_URL": company.url}
+            smoke(app, home, isolated, target, version, check_ui=True, company=company)
+            for log in (target / "desktop").rglob("launch-marks.log"):
+                log.rename(log.with_suffix(".before-move"))
+            moved = move_profile(app, home, isolated, target)
+            if standalone:
+                check_paths(standalone / "opencode.exe", home, env, moved)
+                output(standalone / "opencode.exe", home, env, "storage", "unlink")
+                check_paths(standalone / "opencode.exe", home, env, standalone / "data")
+            print("Windows storage: restart with the migrated login and history")
+            company.mode = "slow"
+            company.calls = 0
+            smoke(app, home, isolated, moved, version, check_ui=True, company=company, signed_in=True)
 
 
 if __name__ == "__main__":

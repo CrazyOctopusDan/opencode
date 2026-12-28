@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 from functools import partial
+from pathlib import Path
 import json
 import shutil
 import sqlite3
@@ -38,6 +39,9 @@ user.SendMessageTimeoutW.restype = wintypes.LPARAM
 
 IDOK = 1
 IDCANCEL = 2
+IDYES = 6
+IDNO = 7
+FIRST_RUN = "首次使用 OpenCode，是否在程序旁保存"
 WM_GETTEXT = 0x000D
 BM_CLICK = 0x00F5
 SMTO_BLOCK_ABORT_IF_HUNG = 0x0003
@@ -92,7 +96,7 @@ def dialog_diagnostics(child):
     return json.dumps({"pid": child.pid, "exit": child.poll(), "windows": windows})
 
 
-def confirmation_button(dialog, pid, prefix):
+def confirmation_button(dialog, pid, prefix, choice=None):
     buttons = []
     matched = False
 
@@ -117,6 +121,12 @@ def confirmation_button(dialog, pid, prefix):
         return True
 
     user.EnumChildWindows(dialog, inspect, 0)
+    if choice is not None:
+        if (prefix != FIRST_RUN or not matched or len(buttons) != 3
+                or {button["id"] for button in buttons} != {IDYES, IDNO, IDCANCEL}
+                or not all(b["pid"] == pid and b["visible"] and b["enabled"] for b in buttons)):
+            return None
+        return next(button["hwnd"] for button in buttons if button["id"] == choice)
     # MessageBoxW(MB_OK) returns IDOK, but its only button on windows-2025 has
     # control ID 2. Count all buttons first so OK/Cancel and Retry/Cancel never qualify.
     if not matched or len(buttons) != 1:
@@ -127,7 +137,7 @@ def confirmation_button(dialog, pid, prefix):
     return None
 
 
-def wait_dialog(child, case, timeout, *, prefix=STORAGE_ERROR):
+def wait_dialog(child, case, timeout, *, prefix=STORAGE_ERROR, choice=None):
     ready = None
 
     @callback
@@ -141,7 +151,7 @@ def wait_dialog(child, case, timeout, *, prefix=STORAGE_ERROR):
         if name.value != "OpenCode":
             return True
         # EnumWindows can see the dialog before MessageBoxW has created its controls.
-        button = confirmation_button(window, child.pid, prefix)
+        button = confirmation_button(window, child.pid, prefix, choice)
         if button:
             ready = (window, button)
         return ready is None
@@ -154,6 +164,28 @@ def wait_dialog(child, case, timeout, *, prefix=STORAGE_ERROR):
         time.sleep(0.1)
     raise SystemExit(f"{case}: missing ready Desktop dialog with expected message and single OK button; "
                      f"{dialog_diagnostics(child)}")
+
+
+def first_run(child, control, *, cancel=False):
+    dialog, button = wait_dialog(child, "first run", 40, prefix=FIRST_RUN, choice=IDCANCEL if cancel else IDYES)
+    for name in ("desktop", "state", "share", "config", "cache", "tmp", "profile.id", "location.json"):
+        require(not (control / name).exists(), "data staged before first storage choice")
+    user.SetForegroundWindow(dialog)
+    require(user.SendMessageTimeoutW(button, BM_CLICK, 0, 0, SMTO_BLOCK_ABORT_IF_HUNG, 3000,
+                                     ctypes.byref(ctypes.c_size_t())), "first storage choice failed")
+    if cancel:
+        require(child.wait(timeout=10) == 0 and not (control / "profile.id").exists(), "cancel selected a profile")
+
+
+def cancel_first_run(app, home, env):
+    child = subprocess.Popen([app / "opencode-desktop.exe"], cwd=home, env=env,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        first_run(child, app / "data", cancel=True)
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            child.wait(timeout=15)
 
 
 def confirm_error(child, case, timeout=40, *, prefix=STORAGE_ERROR):
@@ -228,6 +260,23 @@ def simulate_location(app, home, env):
     point(target, uuid.uuid4().hex)
     reject("mismatched data identity", "identity mismatch")
     point(target)
+    # Emulate power loss either side of the atomic pointer replacement using only this ZIP.
+    # An unpublished prepared pointer is evidence to resume the previous root, never to switch.
+    active = json.loads(pointer.read_bytes())
+    original = pointer.read_bytes()
+    pending = control / "migration.pending"
+    future = {"version": 1, "root": str(missing), "id": uuid.uuid4().hex}
+    candidate = control / f".location-{future['id']}.tmp"
+    candidate.write_bytes(json.dumps(future, ensure_ascii=False, separators=(",", ":")).encode())
+    for journal in ({"from": active, "next": future}, {"from": None, "next": active}):
+        pending.write_bytes(json.dumps(journal).encode())
+        cli = subprocess.run([app / "opencode-cli.exe", "debug", "paths"], cwd=home, env=env,
+                             capture_output=True, timeout=40)
+        require(cli.returncode == 1 and b"migration is pending" in cli.stderr, "CLI bypassed pending migration")
+        subprocess.run([app / "opencode-desktop.exe", "--version"], cwd=home, env=env,
+                       capture_output=True, check=True, timeout=40)
+        require(pointer.read_bytes() == original and not pending.exists() and not candidate.exists()
+                and not missing.exists(), "recovery changed the authoritative profile")
     for root in (control, target):
         with exclusive(root):
             reject(f"exclusive lock on {root.name}", "Cannot lock storage")
@@ -242,7 +291,7 @@ def simulate_location(app, home, env):
     reject("existing OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_DIR", OPENCODE_CONFIG_DIR=str(existing))
     # Saved service overrides are read by the Desktop bootstrap, not by CLI debug paths.
     config = target / "config/opencode/service.json"
-    config.parent.mkdir()
+    config.parent.mkdir(exist_ok=True)
     config.write_text(json.dumps({"env": {"OPENCODE_DB": str(existing / "old.db")}}), encoding="utf-8")
     startup_error(app / "opencode-desktop.exe", home, env, "existing saved database override")
     config.write_text(json.dumps({"env": {
@@ -250,6 +299,11 @@ def simulate_location(app, home, env):
         "XDG_DATA_HOME": str(home / "ignored/saved-data"),
         "OPENCODE_PORTABLE_HOME": str(home / "ignored/saved-home"),
     }}), encoding="utf-8")
+    for required in (".opencode-db-required", ".opencode-desktop-required"):
+        guard = target / required
+        guard.touch()
+        reject(f"missing database for {required}", "Missing storage database")
+        guard.unlink()
     require(marker.read_text(encoding="utf-8") == identity, "storage identity was modified")
     require(not (target / "state/opencode/service.json").exists(), "invalid startup created a service")
     print("Testing a simulated post-migration pointer")
@@ -293,7 +347,7 @@ def move_profile(app, home, env, current):
         parent = subprocess.Popen([exe, "--version"], env=env, cwd=home, stdout=subprocess.DEVNULL)
         require(parent.wait(timeout=40) == 0, "could not prepare migration parent")
         location = {"version": 1, "id": token, "root": str(target)}
-        request = {"pid": parent.pid, "from": previous, "next": location}
+        request = {"pid": parent.pid, "from": previous, "next": location, "had_service_db": True}
         (control / f".move-{token}.json").write_text(json.dumps(request), encoding="utf-8")
         return {**env, "OPENCODE_MOVE_REQUEST": token}, location
 
@@ -301,6 +355,15 @@ def move_profile(app, home, env, current):
     with exclusive(current):
         startup_error(exe, home, blocked, "another client using the source", prefix=MOVE_ERROR)
     require(pointer.read_bytes() == before and not target.exists(), "busy profile was migrated")
+    # A truncated WAL is not a successful checkpoint, even if SQLite opens an older snapshot.
+    wal = db.with_name(db.name + "-wal")
+    full = wal.read_bytes()
+    wal.write_bytes(full[:-1])
+    broken, _ = handoff()
+    startup_error(exe, home, broken, "incomplete WAL", prefix=MOVE_ERROR)
+    require(pointer.read_bytes() == before and not target.exists(), "damaged WAL was published")
+    require(wal.read_bytes() == full[:-1], "source WAL was modified")
+    wal.write_bytes(full)
     ready, expected = handoff()
     helper = subprocess.Popen([exe], cwd=home, env=ready)
     try:
@@ -314,6 +377,11 @@ def move_profile(app, home, env, current):
             helper.wait(timeout=15)
     require(all(digest(p) == value for p, value in original.items()), "original data changed")
     require(digest(target / attachment.relative_to(current)) == original[attachment], "missing attachment")
+    mapping = json.loads((target / "state/opencode/relocations.json").read_bytes())
+    require(mapping["id"] == expected["id"] and Path(mapping["roots"][-1]["data"]) == current / "share/opencode",
+            "relocation history missing")
+    require((target / ".opencode-db-required").exists() and (target / ".opencode-desktop-required").exists(),
+            "missing database safety markers")
     copied = target / db.relative_to(current)
     require(copied.is_file(), "history database missing")
     conn = sqlite3.connect(copied)
