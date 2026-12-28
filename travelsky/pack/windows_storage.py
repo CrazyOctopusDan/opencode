@@ -1,6 +1,6 @@
 """Exercise storage bootstrap and the packaged migration helper on a disposable Windows ZIP."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import ctypes
 from ctypes import wintypes
 from functools import partial
@@ -356,8 +356,6 @@ def move_profile(app, home, env, current):
         conn.close()
     main = current / "share/opencode/opencode.db"
     require(main.is_file() and main.stat().st_size >= 100, "synthetic service database was not initialized")
-    original = {p: digest(p) for p in (main, db, db.with_name(db.name + "-wal"), attachment,
-                                      current / "desktop/data/rune-opencode/opencode.sqlite")}
 
     def handoff():
         token = uuid.uuid4().hex
@@ -373,6 +371,32 @@ def move_profile(app, home, env, current):
     with exclusive(current):
         startup_error(exe, home, blocked, "another client using the source", prefix=MOVE_ERROR + " [M-LOCK]")
     require(pointer.read_bytes() == before and not target.exists(), "busy profile was migrated")
+    # In this stopped, disposable profile, hold the path constant and vary only
+    # the VCS marker. A registered checkout must block copying even without .git.
+    config = (current / "config/opencode").as_posix()
+    project = "fixture-" + uuid.uuid4().hex
+    checkout = current / "desktop/Documents/默认项目 测试"
+    checkout.mkdir(parents=True)
+    (checkout / ".git").mkdir()
+    draft = checkout / "uncommitted.txt"
+    draft.write_bytes(b"keep at original path")
+    with closing(sqlite3.connect(main, timeout=0)) as conn:
+        locations = [Path(row[0]) for row in conn.execute("SELECT worktree FROM project WHERE vcs IS NULL")]
+        print("Non-VCS service locations before fixture: config =", Path(config) in locations,
+              "documents =", any(checkout.parent in path.parents for path in locations))
+        conn.execute("INSERT INTO project(id, worktree, vcs, sandboxes, time_created, time_updated) "
+                     "VALUES (?, ?, 'git', '[]', 1, 1)", (project, config))
+        conn.commit()
+    tree, _ = handoff()
+    startup_error(exe, home, tree, "registered Git checkout", prefix=MOVE_ERROR + " [M-TREE]")
+    require(pointer.read_bytes() == before and not target.exists(), "registered checkout was migrated")
+    with closing(sqlite3.connect(main, timeout=0)) as conn:
+        conn.execute("UPDATE project SET vcs=NULL WHERE id=?", (project,))
+        conn.execute("INSERT INTO worktree(project_id, directory, time_created) VALUES (?, ?, 1)",
+                     (project, checkout.as_posix()))
+        conn.commit()
+    original = {p: digest(p) for p in (draft, main, db, db.with_name(db.name + "-wal"), attachment,
+                                      current / "desktop/data/rune-opencode/opencode.sqlite")}
     # A truncated WAL is not a successful checkpoint, even if SQLite opens an older snapshot.
     wal = db.with_name(db.name + "-wal")
     full = wal.read_bytes()
@@ -394,6 +418,12 @@ def move_profile(app, home, env, current):
             helper.terminate()
             helper.wait(timeout=15)
     require(all(digest(p) == value for p, value in original.items()), "original data changed")
+    require(not (target / checkout.relative_to(current)).exists(), "copied the user's default checkout")
+    with closing(sqlite3.connect((target / main.relative_to(current)).as_uri() + "?mode=ro", uri=True)) as conn:
+        require(conn.execute("SELECT worktree, vcs FROM project WHERE id=?", (project,)).fetchone() == (config, None),
+                "non-VCS project metadata changed during copy")
+        require(conn.execute("SELECT directory FROM worktree WHERE project_id=?", (project,)).fetchall()
+                == [(checkout.as_posix(),)], "registered checkout path changed during copy")
     require(digest(target / attachment.relative_to(current)) == original[attachment], "missing attachment")
     mapping = json.loads((target / "state/opencode/relocations.json").read_bytes())
     require(mapping["id"] == expected["id"] and Path(mapping["roots"][-1]["data"]) == current / "share/opencode",

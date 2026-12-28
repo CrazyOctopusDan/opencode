@@ -37,7 +37,8 @@ OpenCode Sapphire Windows 便携版
 tmp 为临时目录。旧 OPENCODE_DB 或配置变量指向已有外部数据时，请先备份并确认合并方式。
 记住的密码由当前 Windows 用户的凭据库管理，不写入数据目录。换用户、凭据库不可用或
 令牌失效时可能需要重新登录。迁移后请核对历史、附件、草稿、登录及 CLI 实际路径。
-Git 项目和已有工作树保留原址，尤其旧 share\opencode\worktree 可能仍在使用，勿整树删除。
+默认项目、Git 项目和已有工作树保留原址。旧 desktop\Documents 和 share\opencode\worktree
+可能仍在使用，请勿整树删除。
 迁移助手不自动清理原目录。若断电，请先打开桌面恢复，再启动 CLI。
 Windows、独立 CLI 启动早期的运行库释放、浏览器组件及第三方工具仍可能写到系统盘。
 

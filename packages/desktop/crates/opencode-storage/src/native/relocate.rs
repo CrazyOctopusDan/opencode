@@ -155,6 +155,15 @@ struct Content {
 
 type Manifest = BTreeMap<PathBuf, Option<Content>>;
 
+// User projects retain their absolute paths and directory-based IDs. This includes
+// Rune's onboarding project, where the user may have added files or initialized Git.
+fn project_folder(root: &Path) -> Option<&'static str> {
+    if root == Path::new("share/opencode") {
+        return Some("worktree");
+    }
+    (root == Path::new("desktop")).then_some("documents")
+}
+
 fn inventory(
     source: &Path,
     relative: &Path,
@@ -162,8 +171,8 @@ fn inventory(
     roots: &[(PathBuf, PathBuf)],
 ) -> io::Result<()> {
     let meta = check(source)?;
-    if source.file_name().is_some_and(|name| name.eq_ignore_ascii_case(".git")) {
-        return Err(invalid(source, "数据目录内有 Git 仓库或工作树，已保留原址并停止迁移。"));
+    if source.file_name().is_some_and(|name| name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".hg")) {
+        return Err(invalid(source, "数据目录内有版本库或工作树，已保留原址并停止迁移。"));
     }
     if meta.is_dir() {
         visit(source, relative, &meta)?;
@@ -173,9 +182,7 @@ fn inventory(
             // subtree belongs only at its new location, never in both places.
             let path = child.path();
             if roots.iter().any(|(dir, _)| dir == &path) { continue; }
-            // Git links worktrees in both directions. Keep all of them, including
-            // unregistered checkouts and dirty files, at their original location.
-            if relative == Path::new("share/opencode") && child.file_name().eq_ignore_ascii_case("worktree") {
+            if project_folder(relative).is_some_and(|name| child.file_name().eq_ignore_ascii_case(name)) {
                 continue;
             }
             inventory(&path, &relative.join(child.file_name()), visit, roots)?;
@@ -247,7 +254,7 @@ fn verify_sqlite(file: &Path, entries: &Manifest, sources: &[(PathBuf, PathBuf)]
         return Err(stage_error("M-FK")(invalid(file, "数据库外键校验失败。")));
     }
     if file.ends_with(MAIN) {
-        references::verify(&db, file, entries, sources).map_err(stage_error("M-REF"))?;
+        references::verify(&db, file, entries, sources)?;
     }
     db.close().map_err(|(_, e)| error(e))
 }
