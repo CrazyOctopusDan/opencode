@@ -36,7 +36,7 @@ impl ProjectSwitcherHost for App {
     }
 
     fn used_projects(&self) -> Vec<&Project> {
-        App::used_projects(self)
+        App::project_folders(self)
     }
 
     fn other_projects(&self) -> Vec<&Project> {
@@ -242,7 +242,12 @@ impl ProjectSwitcherHost for App {
             };
             let drilled = drilled.clone();
             let read = move |s: &mut App| {
-                let used: Vec<Project> = s.used_projects().into_iter().cloned().collect();
+                let used: Vec<Project> = s.project_folders().into_iter().cloned().collect();
+                let owners = used.iter().filter_map(|p| {
+                    let root = s.project(&p.id)?;
+                    (!opencode_kit::path::same_directory(&root.directory, &p.directory))
+                        .then(|| (root.id.clone(), root.clone()))
+                }).collect();
                 let others: Vec<Project> = s.other_projects().into_iter().cloned().collect();
                 let worktrees = drilled
                     .iter()
@@ -253,9 +258,9 @@ impl ProjectSwitcherHost for App {
                     .as_ref()
                     .and_then(|id| s.project(id))
                     .and_then(|p| s.sidebar_inbox.branches.get(active, &p.directory).map(|b| (p.directory.clone(), b.to_owned())));
-                (used, others, worktrees, branch)
+                (used, owners, others, worktrees, branch)
             };
-            let Some((used, others, worktrees, checkout_branch)) = crate::servers::runtime::with_server(self, &key, read) else {
+            let Some((used, owners, others, worktrees, checkout_branch)) = crate::servers::runtime::with_server(self, &key, read) else {
                 continue;
             };
             out.push(ListedServer {
@@ -264,6 +269,7 @@ impl ProjectSwitcherHost for App {
                 key,
                 kind,
                 used,
+                owners,
                 others,
                 worktrees,
                 checkout_branch,

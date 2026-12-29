@@ -158,7 +158,7 @@ pub(super) struct RowMeta<'a> {
 impl<'a> RowMeta<'a> {
     pub(super) fn of(s: &'a App, ses: &'a SessionInfo, snap: &HomeStatusSnap<'_>, stacked_row: bool) -> Self {
         let server = crate::servers::runtime::active(s);
-        let project = s.project_for_session(ses);
+        let project = crate::projects::folders::at(s, &ses.directory).or_else(|| s.project_for_session(ses));
         let name = project_or_dir_cow(project, &ses.directory);
         // `HomeSessionIndicators`: a busy session shows its activity ring instead of the dot.
         let marks = snap.marks(&ses.id);

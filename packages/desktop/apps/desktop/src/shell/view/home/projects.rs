@@ -26,7 +26,7 @@ fn add_project(s: &mut App, tx: &mut Tx) {
 /// `page_h` tall when known), its rows scrolling inside it, so it stays put at any height.
 /// Stacked above the sessions: 10 down (`mt-2.5`), Settings and Help at the foot.
 pub(super) fn column(s: &App, p: &Pal, selected: Option<&model::Project>, wide: bool, page_h: f32) -> El {
-    let used = s.used_projects();
+    let used = s.project_folders();
     let server = crate::servers::runtime::active(s);
     let failed = s.kernel.slots.get(&crate::projects::HOME_STATE).servers.iter().any(|v| v.key == *server && v.failed());
     // `h-7 pl-1.5 pr-3`: Projects in muted 530, and, with one server, the large ghost-muted
@@ -266,7 +266,7 @@ fn open_project_menu_in(s: &mut App, id: &str, dir: Option<&str>, anchor: String
     let proj = dir
         .and_then(|d| {
             let key = opencode_servers::home::same_directory_key(d);
-            s.projects.iter().find(|p| p.id == id && opencode_servers::home::same_directory_key(&p.directory) == key)
+            s.project_folders().into_iter().find(|p| p.id == id && opencode_servers::home::same_directory_key(&p.directory) == key)
         })
         .or_else(|| s.project(id))
         .cloned();
@@ -301,10 +301,7 @@ fn open_project_menu_in(s: &mut App, id: &str, dir: Option<&str>, anchor: String
             Some("history") => super::browse::history(s, &server, &proj, tx),
             Some("reveal") => super::super::location_card::reveal_project(s, &proj),
             Some("clear") => s.clear_project_notifications(&proj, tx),
-            Some("close") => {
-                let server = crate::servers::runtime::active(s).clone();
-                s.close_project(&server, &proj.id, tx);
-            }
+            Some("close") => s.close_project_folder(&proj.id, &proj.directory, tx),
             _ => {}
         });
     });
@@ -479,7 +476,7 @@ pub(crate) fn home_projects_popover(s: &App, p: &Pal) -> Option<[El; 2]> {
             all = all.fill(p.layer3);
         }
         let mut list = col().key("home-projects-options").w_full().gap(4.0);
-        for proj in s.used_projects() {
+        for proj in s.project_folders() {
             let active = selected_dir.as_deref() == Some(opencode_servers::home::same_directory_key(&proj.directory).as_str());
             list = list.child(project_row_inner(s, p, server, proj, active, failed, row_w));
         }

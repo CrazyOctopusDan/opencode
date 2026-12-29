@@ -48,7 +48,15 @@ pub(crate) struct Group {
 pub(crate) fn new_session(s: &mut App, server: &ServerKey, place: &Place, tx: &mut Tx) {
     tx.instant();
     match place {
-        Place::Project(pr) => crate::projects::ProjectsHost::open_draft_in(s, server, &pr.directory, tx),
+        Place::Project(pr) => {
+            let dir = crate::servers::runtime::with_server(s, server, |s| {
+                crate::projects::folders::at(s, &s.composer_directory())
+                    .filter(|p| p.id == pr.id)
+                    .unwrap_or_else(|| crate::projects::folders::first(s, pr))
+                    .directory.clone()
+            }).unwrap_or_else(|| pr.directory.clone());
+            crate::projects::ProjectsHost::open_draft_in(s, server, &dir, tx);
+        }
         Place::Scratch => {
             if crate::servers::runtime::active(s) != server {
                 crate::servers::runtime::switch(s, server);

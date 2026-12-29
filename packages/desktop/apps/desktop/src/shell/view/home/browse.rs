@@ -145,7 +145,11 @@ pub(crate) fn open_impl(s: &mut App, tx: &mut Tx) {
 pub(crate) fn history_impl(s: &mut App, key: &ServerKey, project: &model::Project, tx: &mut Tx) {
     let (restore_focus, restore_composer) = capture_restore(s, tx);
     let sessions = runtime::with_server(s, key, |s| {
-        let mut rows: Vec<_> = s.sessions.iter().filter(|i| !i.is_archived() && i.parent.is_none() && s.project_for_session(i).is_some_and(|p| p.id == project.id)).collect();
+        let mut rows: Vec<_> = s.sessions.iter().filter(|i| {
+            !i.is_archived() && i.parent.is_none()
+                && s.project_for_session(i).is_some_and(|p| p.id == project.id)
+                && crate::projects::folders::matches(s, project, &i.directory)
+        }).collect();
         rows.sort_by_key(|i| std::cmp::Reverse(s.recent_page.active_ms(i)));
         rows.into_iter().map(|i| (i.id.to_string(), title_of(i).to_owned())).collect()
     }).unwrap_or_default();
@@ -193,7 +197,7 @@ impl BrowseRow<'_> {
     fn with_key<R>(self, f: impl FnOnce(&str) -> R) -> R {
         match self {
             Self::Project { server, project } => {
-                with_stack_key_parts(&["browse-", server.as_str(), "-", project.id.as_str()], f)
+                with_stack_key_parts(&["browse-", server.as_str(), "-", project.directory.as_str()], f)
             }
             Self::Back => f("browse-back"),
             Self::NewSession { .. } => f("browse-new"),
@@ -254,7 +258,7 @@ fn for_each_item<'a>(s: &'a App, mut visit: impl FnMut(BrowseItem<'a>) -> bool) 
         Browser::Projects { search, .. } => {
             let query = LowerQuery::new(&search.text);
             if home.servers.is_empty() {
-                visit_projects(runtime::active(s), s.used_projects(), &query, &mut visit);
+                visit_projects(runtime::active(s), s.project_folders(), &query, &mut visit);
             } else {
                 let multi = home.servers.len() > 1;
                 for server in &home.servers {

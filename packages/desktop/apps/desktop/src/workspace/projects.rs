@@ -12,7 +12,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub use opencode_feature_projects::folder_name;
 pub use opencode_feature_projects::{
-    ProjectSeed, ProjectsHost, ProjectsState, SavedProjects, clean_dir, cmp_projects_at, home,
+    ProjectSeed, ProjectsHost, ProjectsState, SavedProjects, clean_dir, cmp_projects_at, folders, home,
     on_server, open_project_dir, preserve_project_activity, registration_finished,
     same_project_entry, unique_projects,
 };
@@ -393,6 +393,10 @@ impl App {
         touch_project(self, id);
     }
 
+    pub(crate) fn project_folders(&self) -> Vec<&Project> {
+        folders::rows(self)
+    }
+
     pub fn used_projects(&self) -> Vec<&Project> {
         used_projects(self)
     }
@@ -411,6 +415,26 @@ impl App {
 
     pub fn hide_project(&mut self, id: &str, tx: &mut Tx) {
         split::hide_project(self, id, tx);
+    }
+
+    /// A folder row only owns tabs opened there. A repository can still
+    /// be used by another folder, even when they share one project ID.
+    pub(crate) fn close_project_folder(&mut self, id: &str, dir: &str, tx: &mut Tx) {
+        let server = crate::servers::runtime::active(self).clone();
+        if folders::at(self, dir).is_none_or(|p| p.id != id) {
+            if self.project(id).is_some_and(|p| opencode_kit::path::same_directory(&p.directory, dir)) {
+                self.close_project(&server, id, tx);
+            }
+            return;
+        }
+        let tabs: Vec<_> = self.tabs.iter()
+            .filter(|t| t.server == server && opencode_kit::path::same_directory(&t.directory, dir))
+            .map(|t| t.uid())
+            .collect();
+        for uid in tabs {
+            self.close_tab(&uid, tx);
+        }
+        folders::close(self, dir, tx);
     }
 
     /// Closes every open tab belonging to project `id` on `server` and hides the project from this
@@ -473,7 +497,7 @@ impl App {
         {
             // Non-Git folders report `project_id == "global"` (rooted at `/`): keep `opened_dir`
             // instead of resolving `self.project("global")` to `/`.
-            let target = if !pid.is_empty() && pid != "global" {
+            let target = if !pid.is_empty() && pid != "global" && folders::at(self, &opened_dir).is_none() {
                 self.project(&pid)
                     .map(|p| p.directory.clone())
                     .unwrap_or_else(|| if opened_root == "/" { opened_dir.clone() } else { opened_root.clone() })
@@ -484,7 +508,7 @@ impl App {
                 && ((!requested.is_empty() && opencode_kit::path::same(opencode_kit::path::trim(&cur_dir), opencode_kit::path::trim(requested)))
                     || opencode_kit::path::same(opencode_kit::path::trim(&cur_dir), opencode_kit::path::trim(&opened_dir))
                     || opencode_kit::path::same(opencode_kit::path::trim(&cur_dir), opencode_kit::path::trim(&target))
-                    || (pid != "global" && opencode_kit::path::contains(&target, &cur_dir)))
+                    || (pid != "global" && folders::at(self, &cur_dir).is_none() && opencode_kit::path::contains(&target, &cur_dir)))
             {
                 let project_st = &mut self.kernel.slots.get_mut(&crate::settings::SETTINGS_PAGES).project;
                 project_st.server = None;

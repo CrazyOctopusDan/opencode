@@ -297,6 +297,7 @@ fn reconcile(host: &dyn ProjectsHost, seed: &ProjectSeed, closed: &ClosedIndex<'
 /// Seeds `project_state.used` and `project_state.closed` from saved state, reconciling migrated
 /// V1 `server.projects` worktrees and stale `usedProjectIDs` against live server data.
 pub fn init_used_projects(host: &mut dyn ProjectsHost, seed: ProjectSeed) {
+    super::folders::restore(host);
     let closed = host.live_server().map(|s| load_closed_projects(host, &s.base)).unwrap_or_default();
     let should_persist_live = matches!(seed, ProjectSeed::Live(_));
     let reconciled = {

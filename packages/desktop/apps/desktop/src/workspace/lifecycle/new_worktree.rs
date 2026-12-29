@@ -267,6 +267,13 @@ impl App {
     }
 
     pub(crate) fn apply_default_destination(&mut self) {
+        // An explicitly opened subdirectory must not silently create a different checkout.
+        if crate::projects::folders::at(self, self.draft_dir())
+            .is_some_and(|p| crate::projects::folders::is_subfolder(self, p))
+        {
+            self.forget_new_worktree();
+            return;
+        }
         #[cfg(not(all(target_arch = "wasm32", rune_wasm_split)))]
         (split::eager_module().apply_default_destination)(self);
         #[cfg(all(target_arch = "wasm32", rune_wasm_split))]
@@ -515,9 +522,13 @@ impl App {
                     if loc.project_id.is_empty() || loc.project_id == "global" {
                         return;
                     }
-                    let root = if loc.canonical.is_empty() { &loc.project_directory } else { &loc.canonical };
-                    if !root.is_empty() && !opencode_kit::path::same(opencode_kit::path::trim(root), opencode_kit::path::trim(&dir_owned)) {
-                        opencode_kit::model::add_project_sandbox(&loc.project_id, dir_owned.clone());
+                    // A draft can be below its checkout. Only a distinct checkout
+                    // root belongs in the list of worktrees.
+                    let checkout = opencode_kit::path::trim(&loc.project_directory);
+                    if !loc.canonical.is_empty() && !checkout.is_empty() && checkout != "/"
+                        && !opencode_kit::path::same_directory(&loc.canonical, checkout)
+                    {
+                        opencode_kit::model::add_project_sandbox(&loc.project_id, checkout.to_owned());
                     }
                     if s.project(&loc.project_id).is_none() {
                         send_request_live(s, Request::Projects);

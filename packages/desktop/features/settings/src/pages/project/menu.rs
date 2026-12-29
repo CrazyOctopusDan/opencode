@@ -63,16 +63,16 @@ fn handle_option_pick(s: &mut dyn SettingsHost, picked: Option<&str>, dir: &str,
             }
         }
         Some("clear") => {
-            if let Some(x) = s.projects().iter().find(|p| p.directory == dir).cloned() { s.clear_project_notifications(&x, tx); }
+            if let Some(x) = s.used_projects().into_iter().find(|p| p.directory == dir).cloned() { s.clear_project_notifications(&x, tx); }
         }
-        Some("close") => s.hide_project(id, tx),
+        Some("close") => s.hide_project(id, dir, tx),
         _ => {}
     }
 }
 
 pub fn options_with<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, x: &Project, key: &str, size: f32, row_menu: bool) -> El {
     let (dir, id) = (x.directory.clone(), x.id.clone());
-    let used = s.used_projects().iter().any(|u| u.id == x.id);
+    let used = s.used_projects().iter().any(|u| u.id == x.id && opencode_kit::path::same_directory(&u.directory, &x.directory));
     let unread = used && s.project_has_unread(x);
     let anchor = key.to_owned();
     let anchor_open = anchor.clone();

@@ -11,7 +11,7 @@ use rune::machine::Effects;
 
 use super::{Adding, STORE, ServerView, StoreTarget, ensure_hydrated_host, visible_servers, write_store};
 use crate::host::{ProjectsHost, on_server};
-use crate::{cmp_projects, try_open_project_dir, unique_projects, used_projects};
+use crate::{cmp_projects, folders, try_open_project_dir, unique_projects};
 
 /// Borrows `(server, directory)` from steady-state selection variants without cloning, falling
 /// back to [`machine::State::selection`] only while [`machine::State::Hydrating`].
@@ -54,7 +54,7 @@ pub fn selected(host: &dyn ProjectsHost) -> Option<&Project> {
     })
 }
 
-/// Resolves `raw_dir` with the exact precedence of checking [`used_projects`] then
+/// Resolves `raw_dir` with the exact precedence of checking [`crate::used_projects`] then
 /// [`unique_projects`] (exact directory before worktree, ordered by [`cmp_projects`], breaking
 /// exact ties by earliest slice index) without allocating temporary project `Vec`s or sets.
 fn selected_in_dir<'a>(host: &'a dyn ProjectsHost, raw_dir: &str) -> Option<&'a Project> {
@@ -76,6 +76,9 @@ fn selected_in_dir<'a>(host: &'a dyn ProjectsHost, raw_dir: &str) -> Option<&'a 
     }
     if exact.is_some() {
         return exact;
+    }
+    if let Some(folder) = folders::at(host, raw_dir) {
+        return Some(folder);
     }
     let trimmed = opencode_kit::path::trim(raw_dir.trim());
     let used_ids: &[String] = &host.project_state().used;
@@ -106,8 +109,8 @@ fn is_directory_winner(projects: &[Project], index: usize, candidate: &Project) 
     })
 }
 
-/// Whether `directory` belongs to [`used_projects`]'s directory set (matching each used ID to the
-/// first project with that ID, matching [`used_projects`]).
+/// Whether `directory` belongs to [`crate::used_projects`]'s directory set (matching each used ID to the
+/// first project with that ID, matching [`crate::used_projects`]).
 fn is_used_directory(projects: &[Project], used_ids: &[String], directory: &str) -> bool {
     used_ids.iter().any(|id| {
         projects
@@ -356,8 +359,19 @@ pub(super) fn sync(host: &mut dyn ProjectsHost) {
                     machine::Inventory::Pending
                 }
             };
-            let used = used_projects(hr).into_iter().cloned().collect::<Vec<_>>();
-            let used_snap = used.iter().map(|p| machine_project(p, landed_for, None, inventory(p))).collect::<Vec<_>>();
+            let landed_for = landed_for.filter(|(_, dir)| folders::at(hr, dir).is_none());
+            let used = folders::rows(hr).into_iter().cloned().collect::<Vec<_>>();
+            let used_snap = used.iter().map(|p| {
+                if folders::is_subfolder(hr, p) {
+                    return machine::Project {
+                        id: p.id.clone(),
+                        worktree: p.directory.clone(),
+                        directories: Vec::new(),
+                        inventory: machine::Inventory::Loaded,
+                    };
+                }
+                machine_project(p, landed_for, None, inventory(p))
+            }).collect::<Vec<_>>();
             let all_snap = unique_projects(hr).into_iter().map(|p| machine_project(p, landed_for, None, inventory(p))).collect::<Vec<_>>();
             (used, used_snap, all_snap, is_loaded)
         };
@@ -510,6 +524,17 @@ pub(crate) fn note_project_opened(
     tx: &mut Tx,
 ) {
     let hr: &dyn ProjectsHost = host;
+    // Ctrl+O and Settings don't go through Home's Add event. Returning to
+    // Home should keep the picked folder, unless the user has moved on.
+    if matches!(hr.home_state().adding, Adding::Idle)
+        && !requested.is_empty()
+        && same_directory(hr.draft_dir(), opened_dir)
+        && folders::rows(hr).iter().any(|p| same_directory(&p.directory, opened_dir))
+    {
+        let server = hr.active_server();
+        show(host, &server, Some(opened_dir));
+        return;
+    }
     let Adding::Waiting { attempt, server, directory } = &hr.home_state().adding else { return };
     if *server != hr.active_server()
         || requested.is_empty()
@@ -517,7 +542,7 @@ pub(crate) fn note_project_opened(
     {
         return;
     }
-    let used = used_projects(hr);
+    let used = folders::rows(hr);
     let target = [opened_dir, directory.as_str(), resolved_root]
         .into_iter()
         .filter_map(|d| {

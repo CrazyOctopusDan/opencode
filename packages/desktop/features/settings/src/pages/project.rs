@@ -147,7 +147,9 @@ pub fn load(s: &mut dyn SettingsHost, dir: &str, tab: Tab) {
 
 /// The project's tab `tab`.
 pub fn view<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, dir: &str, tab: Tab) -> El {
-    let Some(x) = project(s, dir).cloned() else {
+    let Some(x) = s.used_projects().into_iter()
+        .find(|p| opencode_kit::path::same_directory(&p.directory, dir))
+        .or_else(|| project(s, dir)).cloned() else {
         return page(p, "settings-project-page", header(p, t!("rune.settings.project.menu"), ""), el());
     };
     match tab {

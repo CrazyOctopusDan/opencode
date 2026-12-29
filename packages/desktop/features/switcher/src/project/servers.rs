@@ -36,6 +36,8 @@ pub struct Listed {
     pub hint: Option<String>,
     pub kind: Kind,
     pub used: Vec<Project>,
+    /// Canonical Git projects behind explicitly opened subdirectories.
+    pub owners: HashMap<String, Project>,
     pub others: Vec<Project>,
     /// Each drilled project's worktrees.
     pub worktrees: HashMap<String, Vec<String>>,
@@ -61,6 +63,8 @@ impl PartialEq for Listed {
             && self.kind == other.kind
             && self.checkout_branch == other.checkout_branch
             && self.worktrees == other.worktrees
+            && self.owners.len() == other.owners.len()
+            && self.owners.iter().all(|(id, p)| other.owners.get(id).is_some_and(|v| v.directory == p.directory))
             && projects_eq(&self.used, &other.used)
             && projects_eq(&self.others, &other.others)
     }
@@ -70,7 +74,7 @@ impl Eq for Listed {}
 
 impl Listed {
     pub fn project(&self, id: &str) -> Option<&Project> {
-        self.used.iter().chain(&self.others).find(|p| p.id == id)
+        self.owners.get(id).or_else(|| self.used.iter().chain(&self.others).find(|p| p.id == id))
     }
 }
 
@@ -157,8 +161,9 @@ pub fn project_rows(host: &dyn ProjectSwitcherHost, q: &str, others: bool) -> Ve
         .filter(|(_, _, used)| if others { !used } else { *used || has_query })
         .filter(|(l, p, _)| matcher.matches_any(&[&p.name, &p.directory, if l.kind == Kind::Current { "" } else { &l.name }]))
         .map(|(l, p, used)| {
-            let drillable = opencode_kit::project::with_project_scope(l.key.as_str(), || project_git(&p.id))
-                || l.worktrees.get(&p.id).is_some_and(|w| !w.is_empty());
+            let folder = l.owners.get(&p.id).is_some_and(|root| !super::same_directory(&root.directory, &p.directory));
+            let drillable = !folder && (opencode_kit::project::with_project_scope(l.key.as_str(), || project_git(&p.id))
+                || l.worktrees.get(&p.id).is_some_and(|w| !w.is_empty()));
             build_project_row(p, format!("project:{}:{}", l.key, p.directory), used, drillable, Some(l.key.clone()))
         })
         .collect();

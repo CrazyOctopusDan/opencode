@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod folders;
 pub mod home;
 pub mod host;
 pub mod import;
@@ -42,6 +43,8 @@ pub const REMOTE_PICKER_OVERLAY_ID: &str = "dialog.remote_picker";
 /// Window-scoped project/sidebar UI state (everything except per-server `used` project IDs).
 #[derive(Default)]
 pub struct ProjectsInner {
+    // A picker entry is a directory, not another Git identity or worktree.
+    folders: BTreeMap<ServerKey, Vec<folders::Folder>>,
     /// The folder whose registration owns the draft's location lookup.
     registration: Registration,
     /// Whether Home's compact project filter popover is open.
@@ -139,6 +142,13 @@ impl ProjectsState {
     pub fn home_sync_stamp(&self) -> u64 {
         let mut h = DefaultHasher::new();
         Tracked::untracked(&self.used).hash(&mut h);
+        for (server, folders) in &self.state_untracked().folders {
+            server.hash(&mut h);
+            for folder in folders {
+                folder.project.id.hash(&mut h);
+                folder.project.directory.hash(&mut h);
+            }
+        }
         h.finish()
     }
 }
@@ -359,7 +369,8 @@ pub fn used_projects(host: &dyn ProjectsHost) -> Vec<&Project> {
 /// whatever the server's activity order says since.
 pub fn last_used_project(host: &dyn ProjectsHost) -> Option<&Project> {
     let projects = host.projects();
-    host.project_state().used.iter().find_map(|id| projects.iter().find(|p| &p.id == id))
+    let root = host.project_state().used.iter().find_map(|id| projects.iter().find(|p| &p.id == id))?;
+    Some(folders::first(host, root))
 }
 
 /// Server projects this client hasn't added or has hidden from its used list.
@@ -385,6 +396,7 @@ fn selected_checkout_for_project(host: &dyn ProjectsHost, server: &ServerKey, pr
     let selected_dir = sel.directory?;
     let sel_key = opencode_servers::home::same_directory_key(&selected_dir);
     if opencode_servers::home::same_directory_key(&project.directory) == sel_key
+        || folders::at(host, &selected_dir).is_some_and(|p| p.id == project.id)
         || host.has_worktree_at(project, path::trim(selected_dir.trim()))
         || opencode_kit::project::project_sandboxes(&project.id)
             .iter()
@@ -414,6 +426,7 @@ pub fn hide_project(host: &mut dyn ProjectsHost, id: &str, tx: &mut Tx) {
         .filter(|p| p.id == id || dir.as_deref().is_some_and(|d| opencode_servers::home::same_directory_key(&p.directory) == d))
         .map(|p| p.id.clone())
         .collect();
+    folders::forget(host, id);
     {
         let st = host.project_state_mut();
         st.used.retain(|x| !drop_ids.contains(x) && x != id);
@@ -622,7 +635,8 @@ pub fn apply_project_opened(
     {
         location.project_id.clone()
     } else {
-        ensure_local_project(host, if root == "/" { &dir } else { &root }, Some(&location.project_id))
+        let local = if root == "/" || location.project_id == "global" { &dir } else { &root };
+        ensure_local_project(host, local, Some(&location.project_id))
     };
     // Register secondary checkouts (e.g. a second clone sharing the same Git project ID) on the
     // project's checkout root rather than collapsing them onto the canonical primary worktree.
@@ -648,8 +662,11 @@ pub fn apply_project_opened(
     let resolved = host
         .project(&project_id)
         .map_or_else(|| if root == "/" { dir.clone() } else { root.clone() }, |p| p.directory.clone());
+    // Home needs the picked directory. Only Git/worktree operations should use
+    // the checkout root, even when both folders share one server project ID.
+    let selected = folders::remember(host, &project_id, &dir, &checkout_root);
     touch_project(host, &project_id);
-    home::note_project_opened(host, requested, &checkout_root, &resolved, tx);
+    home::note_project_opened(host, requested, if selected { &dir } else { &checkout_root }, &resolved, tx);
     let server_label = host
         .live_server()
         .map(|s| s.base.trim_start_matches("http://").to_owned())
@@ -678,7 +695,7 @@ pub fn apply_project_opened(
 }
 
 fn ensure_local_project(host: &mut dyn ProjectsHost, dir: &str, preferred_id: Option<&str>) -> String {
-    if let Some(existing) = project_at(host, dir) {
+    if let Some(existing) = project_exactly_at(host, dir, preferred_id.unwrap_or_default()) {
         return existing.id.clone();
     }
     let id = preferred_id

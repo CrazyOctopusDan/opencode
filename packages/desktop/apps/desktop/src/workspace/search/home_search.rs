@@ -42,6 +42,9 @@ pub(crate) fn home_search_scope(s: &App) -> (String, bool) {
 
 fn session_in_project(s: &App, session: &SessionInfo, project: &Project) -> bool {
     let dir = opencode_kit::path::trim(session.directory.trim());
+    if !crate::projects::folders::matches(s, project, dir) {
+        return false;
+    }
     let root = opencode_kit::path::trim(project.directory.trim());
     if (!dir.is_empty() && opencode_kit::path::same(dir, root)) || s.has_worktree_at(project, dir) {
         return true;
@@ -102,7 +105,9 @@ impl HomeSearchHost for App {
 
     fn project_directories(&self, project: &Project) -> Vec<String> {
         let mut dirs = vec![project.directory.clone()];
-        dirs.extend(self.project_worktrees(&project.id, &project.directory));
+        if !crate::projects::folders::is_subfolder(self, project) {
+            dirs.extend(self.project_worktrees(&project.id, &project.directory));
+        }
         dirs
     }
 

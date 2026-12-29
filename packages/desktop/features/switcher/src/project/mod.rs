@@ -366,7 +366,12 @@ fn step_rows(host: &dyn ProjectSwitcherHost, open: &OpenState, q: &str) -> Vec<S
                 .used_projects()
                 .into_iter()
                 .filter(|p| matcher.matches_any(&[&p.name, &p.directory]))
-                .map(|p| project_row_item(p, true))
+                .map(|p| {
+                    if host.project(&p.id).is_some_and(|root| !same_directory(&root.directory, &p.directory)) {
+                        return servers::build_project_row(p, format!("folder:{}:{}", p.id, p.directory), true, false, None);
+                    }
+                    project_row_item(p, true)
+                })
                 .collect();
             if !q.is_empty() {
                 out.extend(others.into_iter().filter(|p| matcher.matches_any(&[&p.name, &p.directory])).map(|p| project_row_item(p, false)));
@@ -711,7 +716,10 @@ pub fn key(host: &mut dyn ProjectSwitcherHost, ev: &KeyEvent, tx: &mut Tx) -> bo
         let multi = !host.project_switcher().servers().is_empty();
         let lit = active(host, &list_rows).and_then(|a| list_rows.iter().find(|r| r.key == a)).map(|r| match &r.kind {
             RowKind::Project { id, drillable: d, server: Some(server), .. } => location::Lit::Project { drillable: *d, key: r.key.clone(), id: id.clone(), server: Some(server.clone()) },
-            RowKind::Project { id, .. } => location::Lit::Project { drillable: drillable(host, id), key: r.key.clone(), id: id.clone(), server: None },
+            RowKind::Project { id, directory, .. } => location::Lit::Project {
+                drillable: host.project(id).is_some_and(|p| same_directory(&p.directory, directory)) && drillable(host, id),
+                key: r.key.clone(), id: id.clone(), server: None,
+            },
             RowKind::Other { .. } => location::Lit::Other,
             RowKind::Add if multi => location::Lit::Add,
             _ => location::Lit::Row,

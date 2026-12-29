@@ -165,7 +165,6 @@ impl SettingsHost for App {
         fn sync_mcp(&mut self, dir: &str);
         fn mcp_servers(&self, dir: &str) -> Option<&[McpServer]>;
         fn run_command(&mut self, id: &str, tx: &mut Tx);
-        fn used_projects(&self) -> Vec<&Project>;
         fn other_projects(&self) -> Vec<&Project>;
         fn project_at(&self, dir: &str) -> Option<&Project>;
         fn apply_project(&mut self, updated: Project);
@@ -410,9 +409,12 @@ impl SettingsHost for App {
         self.commands().iter().any(|c| c.id == id)
     }
 
-    fn hide_project(&mut self, id: &str, tx: &mut Tx) {
-        let server = crate::servers::runtime::active(self).clone();
-        App::close_project(self, &server, id, tx);
+    fn used_projects(&self) -> Vec<&Project> {
+        self.project_folders()
+    }
+
+    fn hide_project(&mut self, id: &str, dir: &str, tx: &mut Tx) {
+        self.close_project_folder(id, dir, tx);
     }
 
     fn project_avatar_image(&self, p: &Pal, project: &Project, size: f32) -> El {

@@ -428,6 +428,11 @@ pub(crate) fn resolve_for_new_session(s: &mut App, here: Option<Here>, defer_on_
 }
 
 fn resolve_inner(s: &mut App, here: Option<Here>) -> (Option<String>, Option<u64>) {
+    if let Some(Here::Selected(dir)) = &here
+        && crate::projects::folders::at(s, dir).is_some_and(|p| crate::projects::folders::is_subfolder(s, p))
+    {
+        return (Some(dir.clone()), None);
+    }
     match s.settings.start_in {
         StartIn::Directory => match server_directory(s).map(str::to_owned) {
             Some(dir) => (Some(dir), None),

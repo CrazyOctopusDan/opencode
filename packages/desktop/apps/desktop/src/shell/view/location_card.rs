@@ -429,7 +429,7 @@ fn show(s: &mut App, info: &opencode_kit::model::SessionInfo, tx: &mut Tx) {
     let dir = s.queue.starts.directory(&info.id).unwrap_or(&info.directory).to_owned();
     let dir_key = branch_key(server, &dir);
     let project = s.project_for_session_in(info, &dir).cloned();
-    let name = crate::view::project_or_dir(project.as_ref(), &dir);
+    let name = crate::view::project_or_dir(crate::projects::folders::at(s, &dir).or(project.as_ref()), &dir);
     let sid = info.id.clone();
     let projectless = opencode_kit::path::is_scratch(&dir);
     let git = !projectless && (project.as_ref().is_some_and(|p| opencode_kit::model::project_git(&p.id))
